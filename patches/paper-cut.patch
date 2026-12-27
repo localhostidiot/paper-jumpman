@@ -1,0 +1,108 @@
+diff --git a/port/include/port/frame_prof.h b/port/include/port/frame_prof.h
+index e2fbdf0..5bf2145 100644
+--- a/port/include/port/frame_prof.h
++++ b/port/include/port/frame_prof.h
+@@ -28,6 +28,8 @@ typedef enum {
+ void portProfMark(PortProfPhase phase);
+ /* a game frame is over (drawn: it was shown) */
+ void portProfFrameEnd(int drawn);
++void portQaLogicDone(void);
++void portQaFreshPresent(void);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/port/src/aurora/battery_aurora.c b/port/src/aurora/battery_aurora.c
+index 595e48c..d630064 100644
+--- a/port/src/aurora/battery_aurora.c
++++ b/port/src/aurora/battery_aurora.c
+@@ -1,3 +1,4 @@
++#include <string.h>
+ /* Battery saver (port/include/port/toggles.h): on battery (or always, as the
+  * setting says), three things that cost the most power go:
+  *
+@@ -96,6 +97,20 @@ int portBatterySkipDraw(void) {
+          * logic stays locked at 60 Hz real-time speed. */
+         skip = (sSinceDrawn < 2) || portViBehindSchedule();
+     }
++    /* Local QEMU visual smoke only: software rendering is extremely slow.
++     * Preserve original game updates and mandatory one-shot framebuffer work;
++     * physical build never uses this opt-in. Not a timing benchmark. */
++    {
++        static int qaSparse=-1;
++        if(qaSparse<0){
++            const char* v=getenv("TTYD_QA_LOCAL_SPARSE");
++            const char* driver=getenv("SDL3SHIM_SDL2_VIDEODRIVER");
++            qaSparse=(v&&driver&&!strcmp(driver,"offscreen"))?atoi(v):0;
++            if(qaSparse<2||qaSparse>8)qaSparse=0;
++        }
++        if(qaSparse&&!portDispMustDraw()&&!portLockstep()&&!portOnlineActive()&&!portReplayActive())
++            skip=sSinceDrawn<qaSparse;
++    }
+     if (skip) {
+         sSinceDrawn++;
+     } else {
+diff --git a/port/src/common/frame_prof_pc.c b/port/src/common/frame_prof_pc.c
+index f619b0c..97bd1ee 100644
+--- a/port/src/common/frame_prof_pc.c
++++ b/port/src/common/frame_prof_pc.c
+@@ -91,3 +91,40 @@ void portProfFrameEnd(int drawn) {
+     sFrames = 0;
+     sDrawn = 0;
+ }
++
++
++// Scratch QA: real host monotonic time, not the game's virtual or interpolated clock.
++// Logic count increments only after each original marioStMain return. Fresh
++// present count increments only after a new completed renderer slot reaches swap.
++#include <stdatomic.h>
++#include <time.h>
++#include <string.h>
++#include "mario/mariost.h"
++#include "driver/seqdrv.h"
++static _Atomic unsigned long long qaPresents;
++void portQaFreshPresent(void) {
++    if (getenv("TTYD_QA_CLOCK")) atomic_fetch_add_explicit(&qaPresents,1,memory_order_relaxed);
++}
++void portQaLogicDone(void) {
++    static int enabled=-1;
++    static unsigned long long count=0,oldCount=0,oldPresents=0,start=0;
++    static int oldSeq=-2,oldBattle=-1;
++    static char oldMap[32];
++    if(enabled<0)enabled=getenv("TTYD_QA_CLOCK")!=NULL;
++    if(!enabled||gp==NULL)return;
++    struct timespec tm;if(clock_gettime(CLOCK_MONOTONIC,&tm))return;
++    unsigned long long now=(unsigned long long)tm.tv_sec*1000000000ull+tm.tv_nsec;
++    unsigned long long presents=atomic_load_explicit(&qaPresents,memory_order_relaxed);++count;
++    int seq=seqGetSeq(),battle=gp->inBattle;
++    char map[32]={0};snprintf(map,sizeof(map),"%.*s",(int)sizeof(gp->currentMapName),gp->currentMapName);
++    if(!start||seq!=oldSeq||battle!=oldBattle||strcmp(map,oldMap)){
++        printf("[QA-SCENE] logic=%llu presents=%llu seq=%d battle=%d map=%s dvd=%d\n",count,presents,seq,battle,map,gp->dvdError);
++        start=now;oldCount=count;oldPresents=presents;oldSeq=seq;oldBattle=battle;memcpy(oldMap,map,sizeof(map));return;
++    }
++    if(now-start>=2000000000ull){
++        double seconds=(now-start)/1e9;
++        printf("[QA-CLOCK] map=%s seq=%d battle=%d logic=%llu fresh_present=%llu wall=%.6f speed=%.3f%% unique_fps=%.3f dvd=%d\n",
++           map,seq,battle,count-oldCount,presents-oldPresents,seconds,(count-oldCount)/(60.0*seconds)*100,(presents-oldPresents)/seconds,gp->dvdError);
++        fflush(stdout);start=now;oldCount=count;oldPresents=presents;
++    }
++}
+diff --git a/src/main.c b/src/main.c
+index 5d54532..c745f4d 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -29,6 +29,7 @@ int main(void) {
+             marioStDisp();
+             portProfMark(PROF_DISP_UNDRAWN);
+             marioStMain();
++            portQaLogicDone();
+             portProfMark(PROF_MAIN);
+             gp->deltaGame = OSGetTick() - base_tick;
+             portBatteryFrameUndrawn();
+@@ -44,6 +45,7 @@ int main(void) {
+ #endif
+         marioStMain();
+ #ifdef TARGET_PC
++        portQaLogicDone();
+         portProfMark(PROF_MAIN);
+ #endif
+         gp->deltaGame = OSGetTick() - base_tick;

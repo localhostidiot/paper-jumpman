@@ -1,0 +1,610 @@
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index e494993..7907ac8 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -287,11 +287,16 @@ void end_frame() noexcept {
+       auto frame = webgpu::sdl2shim_present::acquire();
+       if (frame) {
+         const uint32_t targetFbo = frame->fbo;
+-        webgpu::present_frame(targetFbo);
++        {
++          webgpu::gpu_prof::QaScope timer{"present-resample",0,0,0,webgpu::present_surface_width(),webgpu::present_surface_height()};
++          webgpu::present_frame(targetFbo);
++        }
+         if (rmlTexture.id != 0) {
++          webgpu::gpu_prof::QaScope timer{"rml-ui"};
+           webgpu::composite_ui_overlay(rmlTexture, rmlSampler, rmlOverlay, targetFbo);
+         }
+         {
++          webgpu::gpu_prof::QaScope timer{"imgui"};
+           gl::PassEncoder uiPass(gl::PassTarget{
+               .fbo = targetFbo,
+               .width = webgpu::present_surface_width(),
+diff --git a/lib/dolphin/pad/pad.cpp b/lib/dolphin/pad/pad.cpp
+index 89b597f..4678ebb 100644
+--- a/lib/dolphin/pad/pad.cpp
++++ b/lib/dolphin/pad/pad.cpp
+@@ -8,6 +8,8 @@
+ #include <dolphin/si.h>
+ 
+ #include <array>
++#include <cstdlib>
++#include <SDL3/SDL_events.h>
+ #include <filesystem>
+ #include <limits>
+ #include <ranges>
+@@ -638,6 +640,60 @@ u32 PADRead(PADStatus* status) {
+     }
+ 
+     if (auto* controller = aurora::gamepad::get_controller_for_player(i)) {
++      // GKD Pixel2 has a D-pad and no physical analog sticks. Keep the
++      // standard GameCube mapping for all other controllers/processes.
++      static const bool gkd = std::getenv("TTYD_GKD_CONTROLS") != nullptr;
++      if (gkd && i == 0) {
++        const unsigned mask=PAD_BUTTON_UP|PAD_BUTTON_DOWN|PAD_BUTTON_LEFT|PAD_BUTTON_RIGHT;
++        SDL_Joystick* joy=SDL_GetGamepadJoystick(controller->m_controller);
++        const char* name=joy ? SDL_GetJoystickName(joy) : nullptr;
++        const bool pixel=name && std::string_view(name)=="gkd_pixel2_joypad" &&
++            SDL_GetNumJoystickButtons(joy)>=14 && SDL_GetNumJoystickAxes(joy)<=2;
++        bool pressed=false;
++        if (pixel) {
++          // Identical physical button order and GC semantics to the working
++          // Tales of Symphonia Pixel2 input path, independent of SDL's GUID/CRC.
++          const auto b=[&](int index){ return SDL_GetJoystickButton(joy,index); };
++          unsigned buttons=0;
++          if(b(0)) buttons|=PAD_BUTTON_A;
++          if(b(1)) buttons|=PAD_BUTTON_B;
++          if(b(3)) buttons|=PAD_BUTTON_X;
++          if(b(2)) buttons|=PAD_BUTTON_Y;
++          if(b(4)) buttons|=PAD_TRIGGER_L;
++          if(b(5)) buttons|=PAD_TRIGGER_R;
++          if(b(7)) buttons|=PAD_TRIGGER_Z;
++          if(b(9)) buttons|=PAD_BUTTON_START;
++          const unsigned dirs=(b(10)?PAD_BUTTON_UP:0)|(b(11)?PAD_BUTTON_DOWN:0)|
++              (b(12)?PAD_BUTTON_LEFT:0)|(b(13)?PAD_BUTTON_RIGHT:0);
++          if(b(6)) { buttons|=dirs; status[i].stickX=0; status[i].stickY=0; }
++          else { status[i].stickX=static_cast<int8_t>((int(b(13))-int(b(12)))*127);
++                 status[i].stickY=static_cast<int8_t>((int(b(10))-int(b(11)))*127); }
++          status[i].button=static_cast<u16>(buttons);
++          status[i].substickX=0; status[i].substickY=0;
++          status[i].triggerLeft=b(4)?255:0; status[i].triggerRight=b(5)?255:0;
++          pressed=b(8)&&b(9);
++        } else {
++          // Portable D-pad-only fallback for other devices; leave their
++          // physical face/shoulder assignment to the platform mapping.
++          const unsigned dirs=status[i].button & mask;
++          const bool digital=SDL_GetGamepadAxis(controller->m_controller,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)>16000;
++          if (digital && dirs) { status[i].stickX=0; status[i].stickY=0; }
++          else if (dirs) {
++            const int x=!!(dirs&PAD_BUTTON_RIGHT)-!!(dirs&PAD_BUTTON_LEFT);
++            const int y=!!(dirs&PAD_BUTTON_UP)-!!(dirs&PAD_BUTTON_DOWN);
++            if (x && status[i].stickX==0) status[i].stickX=static_cast<int8_t>(x*127);
++            if (y && status[i].stickY==0) status[i].stickY=static_cast<int8_t>(y*127);
++            status[i].button &= ~mask;
++          }
++          pressed=SDL_GetGamepadButton(controller->m_controller,SDL_GAMEPAD_BUTTON_BACK) &&
++                  SDL_GetGamepadButton(controller->m_controller,SDL_GAMEPAD_BUTTON_START);
++        }
++        static bool quitHeld=false;
++        if(pressed && !quitHeld) {
++          SDL_Event event{};event.type=SDL_EVENT_QUIT;SDL_PushEvent(&event);
++        }
++        quitHeld=pressed;
++      }
+       if (controller->m_hasRumble) {
+         rumbleSupport |= PAD_CHAN0_BIT >> i;
+       }
+diff --git a/lib/gfx/common.cpp b/lib/gfx/common.cpp
+index 793fd03..8cd997c 100644
+--- a/lib/gfx/common.cpp
++++ b/lib/gfx/common.cpp
+@@ -409,7 +409,7 @@ static std::array<FramePacket, FrameSlotCount> g_framePackets;
+ static FramePacket* g_recordingFrame = nullptr;
+ static size_t g_recordingFrameSlot = 0;
+ static uint64_t g_nextFrameId = 1;
+-static render_worker::FrameSlotPool g_frameSlots{FrameSlotCount};
++static render_worker::FrameSlotPool g_frameSlots{FrameSlotCount, std::getenv("TTYD_QA_ROUND_ROBIN") != nullptr};
+ static u32 g_currentRenderPass = UINT32_MAX;
+ static bool g_inOffscreen = false;
+ static std::optional<RenderPass> g_suspendedEfbPass;
+@@ -1871,8 +1871,9 @@ static void render(FramePacket& frame, RenderPass& passInfo, uint32_t passIndex)
+   // Palette conversions render into their own destination textures (a later draw in THIS
+   // pass may sample them), so they run before -- and independently of -- this pass's own
+   // attachment, even for a discardable pass.
+-  for (const auto& conv : passInfo.paletteConvs) {
+-    tex_palette_conv::run(conv);
++  if (!passInfo.paletteConvs.empty()) {
++    webgpu::gpu_prof::QaScope timer{"palette",passInfo.paletteConvs.size(),0,0,passInfo.targetSize.width,passInfo.targetSize.height,passIndex};
++    for (const auto& conv : passInfo.paletteConvs) tex_palette_conv::run(conv);
+   }
+   if (passInfo.discardable) {
+     return;
+@@ -1883,6 +1884,17 @@ static void render(FramePacket& frame, RenderPass& passInfo, uint32_t passIndex)
+     return;
+   }
+ 
++  {
++  uint64_t nd=0,nv=0,ni=0,na=0,np=0;
++  PipelineRef previous{};bool pipelineSeen=false;
++  if (webgpu::gpu_prof::qa_sample()) for(const auto& c:passInfo.commands) {
++    if(c.type==CommandType::Draw && c.data.draw.type==ShaderType::GX){
++      ++nd;nv+=c.data.draw.gx.vtxCount;ni+=c.data.draw.gx.indexCount;
++      if(c.data.draw.gx.dstAlpha!=UINT32_MAX)++na;
++      if(!pipelineSeen || previous!=c.data.draw.gx.pipeline) {++np;previous=c.data.draw.gx.pipeline;pipelineSeen=true;}
++    }
++  }
++  webgpu::gpu_prof::QaScope timer{passInfo.label.rfind("EFB",0)==0?"gx-efb":"gx-offscreen",nd,nv,ni,passInfo.targetSize.width,passInfo.targetSize.height,passIndex,na,np};
+   const bool hasDepth = passInfo.hasDepth && passInfo.depthStencilView.id != 0;
+   const gl::GLuint fbo = gl::get_framebuffer(passInfo.colorView, hasDepth ? &passInfo.depthStencilView : nullptr);
+   gl::gl.BindFramebuffer(gl::GL_FRAMEBUFFER, fbo);
+@@ -1937,11 +1949,14 @@ static void render(FramePacket& frame, RenderPass& passInfo, uint32_t passIndex)
+     gl::gl.InvalidateFramebuffer(gl::GL_FRAMEBUFFER, invalidateCount, invalidate.data());
+   }
+ 
++  } // end non-overlapping GX pass timer
++
+   // EFB resolve: copy (and format-convert / scale) this pass's color into the GX texture
+   // the game asked for. The crop UV transform lives in resolveUniformRange (S1c); the
+   // conversion / passthrough shaders render into resolveTarget's FBO.
+   if (passInfo.resolveTarget) {
+     const auto& dstSize = passInfo.resolveTarget->size;
++    webgpu::gpu_prof::QaScope timer{"efb-resolve",0,0,0,dstSize.width,dstSize.height,passIndex};
+     const bool needsConversion = tex_copy_conv::needs_conversion(passInfo.resolveFormat);
+     const bool needsScaling = dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||
+                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
+@@ -1969,6 +1984,7 @@ static void render(FramePacket& frame, RenderPass& passInfo, uint32_t passIndex)
+   // Full-target color snapshot for the public resolve_pass API (off the live TP path;
+   // depth snapshot stays gated in tex_copy_conv::snapshot_depth).
+   if (passInfo.snapshotColorDst.id != 0) {
++    webgpu::gpu_prof::QaScope timer{"efb-snapshot",0,0,0,passInfo.targetSize.width,passInfo.targetSize.height,passIndex};
+     blit_texture_region(passInfo.copySourceTexture, gl::Origin3D{}, passInfo.snapshotColorDst, gl::Origin3D{},
+                         passInfo.targetSize, /*flipY=*/false);
+   }
+diff --git a/lib/gfx/render_worker.cpp b/lib/gfx/render_worker.cpp
+index 4ad37fe..b07669e 100644
+--- a/lib/gfx/render_worker.cpp
++++ b/lib/gfx/render_worker.cpp
+@@ -162,7 +162,7 @@ size_t BoundedQueue::size() const {
+   return m_items.size();
+ }
+ 
+-FrameSlotPool::FrameSlotPool(size_t slotCount) : m_freeSlots(slotCount, true) {}
++FrameSlotPool::FrameSlotPool(size_t slotCount, bool roundRobin) : m_freeSlots(slotCount, true), m_roundRobin(roundRobin) {}
+ 
+ size_t FrameSlotPool::acquire() {
+   std::unique_lock lock{m_mutex};
+@@ -175,9 +175,13 @@ size_t FrameSlotPool::acquire() {
+     return false;
+   });
+   for (size_t i = 0; i < m_freeSlots.size(); ++i) {
+-    if (m_freeSlots[i]) {
+-      m_freeSlots[i] = false;
+-      return i;
++    // Prefer the least recently issued packet's GPU buffer. Still wait on its
++    // existing GPU fence before writes; never change eligibility or capacity.
++    const size_t slot = m_roundRobin ? (m_nextSlot + i) % m_freeSlots.size() : i;
++    if (m_freeSlots[slot]) {
++      m_freeSlots[slot] = false;
++      if (m_roundRobin) m_nextSlot = (slot + 1) % m_freeSlots.size();
++      return slot;
+     }
+   }
+   return 0;
+@@ -186,9 +190,13 @@ size_t FrameSlotPool::acquire() {
+ std::optional<size_t> FrameSlotPool::try_acquire() {
+   std::lock_guard lock{m_mutex};
+   for (size_t i = 0; i < m_freeSlots.size(); ++i) {
+-    if (m_freeSlots[i]) {
+-      m_freeSlots[i] = false;
+-      return i;
++    // Prefer the least recently issued packet's GPU buffer. Still wait on its
++    // existing GPU fence before writes; never change eligibility or capacity.
++    const size_t slot = m_roundRobin ? (m_nextSlot + i) % m_freeSlots.size() : i;
++    if (m_freeSlots[slot]) {
++      m_freeSlots[slot] = false;
++      if (m_roundRobin) m_nextSlot = (slot + 1) % m_freeSlots.size();
++      return slot;
+     }
+   }
+   return std::nullopt;
+@@ -208,6 +216,7 @@ void FrameSlotPool::reset() {
+   {
+     std::lock_guard lock{m_mutex};
+     std::fill(m_freeSlots.begin(), m_freeSlots.end(), true);
++    m_nextSlot = 0;
+   }
+   m_cv.notify_all();
+ }
+diff --git a/lib/gfx/render_worker.hpp b/lib/gfx/render_worker.hpp
+index 55d15ec..c7fdc1b 100644
+--- a/lib/gfx/render_worker.hpp
++++ b/lib/gfx/render_worker.hpp
+@@ -61,7 +61,7 @@ private:
+ 
+ class FrameSlotPool {
+ public:
+-  explicit FrameSlotPool(size_t slotCount);
++  explicit FrameSlotPool(size_t slotCount, bool roundRobin = false);
+ 
+   size_t acquire();
+   std::optional<size_t> try_acquire();
+@@ -73,6 +73,8 @@ private:
+   mutable std::mutex m_mutex;
+   std::condition_variable m_cv;
+   std::vector<bool> m_freeSlots;
++  const bool m_roundRobin;
++  size_t m_nextSlot = 0;
+ };
+ 
+ void initialize();
+diff --git a/lib/gl/context.cpp b/lib/gl/context.cpp
+index 1283c63..4825683 100644
+--- a/lib/gl/context.cpp
++++ b/lib/gl/context.cpp
+@@ -125,9 +125,28 @@ bool create_device(const ContextConfig& cfg) {
+     return false;
+   }
+ 
+-  if (!choose_pbuffer_config(g_eglDisplay, g_eglConfig)) {
+-    Log.error("[gl] sdl2-shim context: no pbuffer/ES3 EGLConfig (eglChooseConfig failed)");
+-    return false;
++  // GBM/KMSDRM can expose only window configurations. The worker renders to
++  // FBOs (not to the default surface), so use the borrowed context's exact
++  // config and surfaceless binding if the pbuffer configuration is absent.
++  const bool havePbuffer = choose_pbuffer_config(g_eglDisplay, g_eglConfig);
++  if (!havePbuffer) {
++    constexpr EGLint configIdAttr = 0x3028; // EGL_CONFIG_ID
++    constexpr EGLint dontCare = -1; // EGL_DONT_CARE
++    using QueryContext = EGLBoolean (*)(EGLDisplay, EGLContext, EGLint, EGLint*);
++    auto query = reinterpret_cast<QueryContext>(cfg.shimGetProc("eglQueryContext"));
++    EGLint configId = 0, count = 0;
++    if (query == nullptr || cfg.shareEglContext == nullptr ||
++        query(g_eglDisplay, cfg.shareEglContext, configIdAttr, &configId) != EGL_TRUE ||
++        configId <= 0) {
++      Log.error("[gl] sdl2-shim: unable to query borrowed EGL config");
++      return false;
++    }
++    const EGLint attrs[] = {configIdAttr, configId, EGL_SURFACE_TYPE, dontCare, EGL_NONE};
++    if (gl.eglChooseConfig(g_eglDisplay, attrs, &g_eglConfig, 1, &count) != EGL_TRUE || count < 1) {
++      Log.error("[gl] sdl2-shim: borrowed EGL config {} not accessible", configId);
++      return false;
++    }
++    Log.info("[gl] sdl2-shim: GBM window config {}, using surfaceless worker contexts", configId);
+   }
+ 
+   const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+@@ -138,7 +157,7 @@ bool create_device(const ContextConfig& cfg) {
+               gl.eglGetError != nullptr ? gl.eglGetError() : 0);
+     return false;
+   }
+-  g_eglRenderSurface = create_dummy_pbuffer(g_eglDisplay, g_eglConfig);
++  g_eglRenderSurface = havePbuffer ? create_dummy_pbuffer(g_eglDisplay, g_eglConfig) : EGL_NO_SURFACE;
+   if (g_eglRenderSurface == EGL_NO_SURFACE) {
+     Log.warn("[gl] sdl2-shim context: render pbuffer unavailable; relying on surfaceless make-current");
+   }
+@@ -150,7 +169,7 @@ bool create_device(const ContextConfig& cfg) {
+     Log.warn("[gl] sdl2-shim context: share context creation failed (egl 0x{:x}); compiler thread disabled",
+              gl.eglGetError != nullptr ? gl.eglGetError() : 0);
+   } else {
+-    g_eglShareSurface = create_dummy_pbuffer(g_eglDisplay, g_eglConfig);
++    g_eglShareSurface = havePbuffer ? create_dummy_pbuffer(g_eglDisplay, g_eglConfig) : EGL_NO_SURFACE;
+   }
+ 
+   // Leave the shim's context current on the main thread (it owns present/blit-and-swap); the
+diff --git a/lib/gl/device.cpp b/lib/gl/device.cpp
+index 93f79c5..97c06e2 100644
+--- a/lib/gl/device.cpp
++++ b/lib/gl/device.cpp
+@@ -11,6 +11,7 @@
+ // creation, draws, present) runs on the worker. present_frame() is invoked from the
+ // end-frame callback, which the worker executes.
+ 
++extern "C" void portQaFreshPresent(void) __attribute__((weak));
+ #include "../webgpu/gpu.hpp"
+ 
+ #include "../gfx/render_worker.hpp"
+@@ -605,6 +606,7 @@ void present_swap() noexcept {
+   gl::reset_state_cache();
+   if (g_sdlWindow != nullptr) {
+     SDL_GL_SwapWindow(g_sdlWindow);
++    if (portQaFreshPresent) portQaFreshPresent();
+   }
+ }
+ 
+diff --git a/lib/webgpu/gpu_prof.cpp b/lib/webgpu/gpu_prof.cpp
+index 02ed848..66c9000 100644
+--- a/lib/webgpu/gpu_prof.cpp
++++ b/lib/webgpu/gpu_prof.cpp
+@@ -1,20 +1,78 @@
+-// GPU profiling zones -- stubbed for the GL backend.
+-//
+-// The original implementation wrote Dawn timestamp queries into a Tracy GPU
+-// context. That is Dawn-specific; the GL backend has no equivalent yet (Phase 7
+-// may reintroduce it via EXT_disjoint_timer_query). The Zone class is a no-op
+-// defined inline in gpu_prof.hpp; the frame/submit markers below do nothing so the
+-// call sites keep their shape.
+-
+ #include "gpu_prof.hpp"
+-
++#include "../gl/gl_core.hpp"
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <cstdio>
+ namespace aurora::webgpu::gpu_prof {
+-
++namespace {
++using gl::GLenum; using gl::GLuint; using gl::GLint; using gl::GLsizei;
++constexpr GLenum Elapsed=0x88BF, Available=0x8867, Result=0x8866, Disjoint=0x8FBB, Bits=0x8864;
++using Gen=void(*)(GLsizei,GLuint*);using Begin=void(*)(GLenum,GLuint);using End=void(*)(GLenum);
++using GetAvailable=void(*)(GLuint,GLenum,GLuint*);using Get64=void(*)(GLuint,GLenum,uint64_t*);
++using GetQuery=void(*)(GLenum,GLenum,GLint*);
++struct Slot { GLuint id=0; bool busy=false, valid=false; uint64_t frame=0,draws=0,verts=0,indices=0,dstAlpha=0,pipelineChanges=0;
++              uint32_t width=0,height=0,pass=0;const char* category=nullptr; };
++struct Profiler {
++  int supported=-1; bool active=false; bool sample=false; uint64_t frame=0; std::array<Slot,64> slots{};
++  Gen gen=nullptr; Begin begin=nullptr; End end=nullptr; GetAvailable available=nullptr; Get64 result=nullptr;
++  GetQuery getQuery=nullptr;
++};
++thread_local Profiler state;
++template<class T> T load(const char* s){return reinterpret_cast<T>(gl::resolve(nullptr,s));}
++bool requested() { static const bool enabled=std::getenv("TTYD_QA_GPU_PASSES")!=nullptr;return enabled; }
++void init() {
++  auto& p=state; p.supported=0;
++  GLint n=0;gl::gl.GetIntegerv(gl::GL_NUM_EXTENSIONS,&n);
++  bool ext=false;
++  for(GLint i=0;i<n;++i) {
++    const char* name=reinterpret_cast<const char*>(gl::gl.GetStringi(gl::GL_EXTENSIONS,static_cast<GLuint>(i)));
++    if(name&&std::strcmp(name,"GL_EXT_disjoint_timer_query")==0) {ext=true;break;}
++  }
++  if(!ext){std::puts("[GPU-QA] EXT_disjoint_timer_query unsupported");return;}
++  p.gen=load<Gen>("glGenQueriesEXT");p.begin=load<Begin>("glBeginQueryEXT");p.end=load<End>("glEndQueryEXT");
++  p.available=load<GetAvailable>("glGetQueryObjectuivEXT");p.result=load<Get64>("glGetQueryObjectui64vEXT");
++  p.getQuery=load<GetQuery>("glGetQueryivEXT");
++  if(!p.gen||!p.begin||!p.end||!p.available||!p.result||!p.getQuery){std::puts("[GPU-QA] incomplete EXT query API");return;}
++  GLint bits=0;p.getQuery(Elapsed,Bits,&bits);
++  if(bits<=0){std::puts("[GPU-QA] elapsed query unavailable");return;}
++  p.supported=1;
++  std::printf("[GPU-QA] timer query enabled bits=%d sample_every=16 pool=64 delay_frames=4\n",bits);
++}
++}
+ void initialize() {}
+-void shutdown() {}
+-
+-void frame_begin() {}
++void shutdown() {} // query objects belong to worker GL context, released by context destruction
++void frame_begin() {
++  if(!requested())return;auto& p=state;
++  if(p.supported<0)init();
++  if(!p.supported)return;
++  ++p.frame; p.sample=(p.frame%16)==0;
++  GLint disjoint=0;gl::gl.GetIntegerv(Disjoint,&disjoint);
++  if(disjoint){for(auto& q:p.slots)if(q.busy)q.valid=false;std::puts("[GPU-QA] discard disjoint interval");}
++  for(auto& q:p.slots)if(q.busy&&p.frame-q.frame>=4){
++    GLuint ready=0;p.available(q.id,Available,&ready);
++    if(!ready)continue; // never wait for result
++    uint64_t ns=0;
++    if(q.valid){p.result(q.id,Result,&ns);
++      std::printf("[GPU-QA] frame=%llu category=%s pass=%u gpu_ms=%.3f draws=%llu vertices=%llu indices=%llu dst_alpha_draws=%llu pipeline_changes=%llu target=%ux%u\n",
++       (unsigned long long)q.frame,q.category,q.pass,double(ns)/1e6,(unsigned long long)q.draws,
++       (unsigned long long)q.verts,(unsigned long long)q.indices,(unsigned long long)q.dstAlpha,(unsigned long long)q.pipelineChanges,q.width,q.height);}
++    q.busy=false;q.valid=false;
++  }
++}
++bool qa_sample() noexcept {return requested()&&state.supported>0&&state.sample&&!state.active;}
++QaScope::QaScope(const char* category,uint64_t draws,uint64_t verts,uint64_t indices,uint32_t width,uint32_t height,uint32_t pass,uint64_t dstAlpha,uint64_t pipelineChanges) noexcept {
++  if(!qa_sample())return; auto& p=state;
++  for(size_t i=0;i<p.slots.size();++i){
++    auto& q=p.slots[i];if(q.busy)continue;
++    if(!q.id){p.gen(1,&q.id);if(!q.id)return;}
++    q.busy=true;q.valid=true;q.frame=p.frame;q.category=category;q.draws=draws;q.verts=verts;q.indices=indices;
++    q.width=width;q.height=height;q.pass=pass;q.dstAlpha=dstAlpha;q.pipelineChanges=pipelineChanges;p.active=true;m_slot=static_cast<int>(i);
++    p.begin(Elapsed,q.id);return;
++  }
++  // Pool exhausted: drop diagnostic sample; never queue more or stall.
++}
++QaScope::~QaScope(){if(m_slot>=0){state.end(Elapsed);state.active=false;}}
+ void frame_end() {}
+ void after_submit() {}
+-
+-} // namespace aurora::webgpu::gpu_prof
++}
+diff --git a/lib/webgpu/gpu_prof.hpp b/lib/webgpu/gpu_prof.hpp
+index 97865a4..14df796 100644
+--- a/lib/webgpu/gpu_prof.hpp
++++ b/lib/webgpu/gpu_prof.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <string_view>
++#include <cstdint>
+ 
+ // GPU profiling zones. These wrapped Dawn timestamp-query writes into a Tracy GPU
+ // context; that machinery is Dawn-specific and is stubbed for the GL backend
+@@ -15,6 +16,19 @@ void shutdown();
+ void frame_begin();
+ void frame_end();
+ void after_submit();
++// Optional GLES diagnostic. No draw-state change or synchronous result retrieval.
++// Query intervals must not overlap; bounded pool and sampling are internal.
++bool qa_sample() noexcept;
++class QaScope {
++public:
++  QaScope(const char* category, uint64_t draws=0, uint64_t vertices=0, uint64_t indices=0,
++          uint32_t width=0, uint32_t height=0, uint32_t pass=0, uint64_t dstAlpha=0, uint64_t pipelineChanges=0) noexcept;
++  ~QaScope();
++  QaScope(const QaScope&) = delete;
++  QaScope& operator=(const QaScope&) = delete;
++private:
++  int m_slot=-1;
++};
+ 
+ class Zone {
+ public:
+diff --git a/lib/webgpu/sdl2shim_present.cpp b/lib/webgpu/sdl2shim_present.cpp
+index bdabb75..784fa3e 100644
+--- a/lib/webgpu/sdl2shim_present.cpp
++++ b/lib/webgpu/sdl2shim_present.cpp
+@@ -1,3 +1,4 @@
++extern "C" void portQaFreshPresent(void) __attribute__((weak));
+ #include "sdl2shim_present.hpp"
+ 
+ #include <algorithm>
+@@ -86,6 +87,12 @@ bool g_hasReadyFrame = false;
+ uint32_t g_readySlot = 0;
+ bool g_aborting = false;
+ 
++bool qa_server_wait() {
++  static const bool enabled = std::getenv("TTYD_QA_SERVER_WAIT") != nullptr;
++  return enabled && gl::gl.eglWaitSyncKHR != nullptr &&
++         gl::gl.eglClientWaitSyncKHR != nullptr && gl::gl.eglCreateSyncKHR != nullptr;
++}
++
+ void destroy_sync(void*& sync) {
+   if (sync != nullptr && gl::gl.eglDestroySyncKHR != nullptr) {
+     gl::gl.eglDestroySyncKHR(g_display, sync);
+@@ -283,6 +290,10 @@ void blit_and_swap(Slot& slot) {
+   int drawableWidth = static_cast<int>(g_width);
+   int drawableHeight = static_cast<int>(g_height);
+   SDL_GetWindowSizeInPixels(window, &drawableWidth, &drawableHeight);
++  if (std::getenv("TTYD_QA_LOCAL_640") && std::getenv("SDL3SHIM_SDL2_VIDEODRIVER") &&
++      std::strcmp(std::getenv("SDL3SHIM_SDL2_VIDEODRIVER"),"offscreen")==0) {
++    drawableWidth=640;drawableHeight=480;
++  }
+ 
+   // $TTYD_TIMING_LOG: where the main thread's blocked time in here goes. The GPU's part is measured
+   // with a CPU wait on the worker's fence (the frame's GPU work done), the swap's part (SDL2 KMSDRM:
+@@ -300,7 +311,11 @@ void blit_and_swap(Slot& slot) {
+   // on the Mali blob. The server wait stays as the fallback without eglClientWaitSyncKHR.
+   const auto tGpu = SwapClock::now();
+   bool gpuWaited = false;
+-  if (slot.fwdSync != nullptr && gl::gl.eglClientWaitSyncKHR != nullptr) {
++  if (slot.fwdSync != nullptr && qa_server_wait()) {
++    // Preserve inter-context dependency, but queue it on the shim GL stream.
++    gpuWaited = gl::gl.eglWaitSyncKHR(g_display, slot.fwdSync, 0) != 0;
++  }
++  if (!gpuWaited && slot.fwdSync != nullptr && gl::gl.eglClientWaitSyncKHR != nullptr) {
+     gl::gl.eglClientWaitSyncKHR(g_display, slot.fwdSync, 1u /* EGL_SYNC_FLUSH_COMMANDS_BIT_KHR */,
+                                 RevSyncWaitTimeoutNs);
+     gpuWaited = true;
+@@ -344,9 +359,13 @@ void blit_and_swap(Slot& slot) {
+   gl::gl.Flush();
+ 
+   // Autonomous screenshot trigger
+-  if (access("/tmp/ttyd_screenshot.req", F_OK) == 0) {
++  const char* qaReq = getenv("TTYD_QA_LOCAL_SHOT_REQ");
++  const char* qaDone = getenv("TTYD_QA_LOCAL_SHOT_DONE");
++  if (!qaReq || !*qaReq) qaReq = "/tmp/ttyd_screenshot.req";
++  if (!qaDone || !*qaDone) qaDone = "/tmp/ttyd_screenshot.done";
++  if (access(qaReq, F_OK) == 0) {
+     char customOut[256] = {};
+-    if (FILE* rf = fopen("/tmp/ttyd_screenshot.req", "r")) {
++    if (FILE* rf = fopen(qaReq, "r")) {
+       if (fgets(customOut, sizeof(customOut), rf)) {
+         size_t len = strlen(customOut);
+         while (len > 0 && (customOut[len - 1] == '\n' || customOut[len - 1] == '\r' || customOut[len - 1] == ' ')) {
+@@ -355,7 +374,7 @@ void blit_and_swap(Slot& slot) {
+       }
+       fclose(rf);
+     }
+-    unlink("/tmp/ttyd_screenshot.req");
++    unlink(qaReq);
+     const int sw = drawableWidth > 0 ? drawableWidth : 640;
+     const int sh = drawableHeight > 0 ? drawableHeight : 480;
+     std::vector<uint8_t> px(sw * sh * 4);
+@@ -379,7 +398,7 @@ void blit_and_swap(Slot& slot) {
+       }
+       fclose(fp);
+       if (directPpm) {
+-        if (FILE* df = fopen("/tmp/ttyd_screenshot.done", "wb")) {
++        if (FILE* df = fopen(qaDone, "wb")) {
+           fclose(df);
+         }
+       } else if (outLen > 0) {
+@@ -401,6 +420,7 @@ void blit_and_swap(Slot& slot) {
+   } else {
+     SDL_GL_SwapWindow(window);
+   }
++  if (!qa_server_wait() && portQaFreshPresent) portQaFreshPresent();
+   if (s_timeSwap) {
+     const double swapMs = ms_since(tSwap);
+     s_gpuSum += gpuMs;
+@@ -570,7 +590,9 @@ std::optional<AcquiredFrame> acquire() {
+         lock.unlock();
+         Slot& slot = g_slots[chosenSlot];
+         if (slot.revSync != nullptr && gl::gl.eglClientWaitSyncKHR != nullptr) {
+-          gl::gl.eglClientWaitSyncKHR(g_display, slot.revSync, 0, RevSyncWaitTimeoutNs);
++          const auto waited = gl::gl.eglClientWaitSyncKHR(g_display, slot.revSync, 0, RevSyncWaitTimeoutNs);
++          if (qa_server_wait() && waited == gl::EGL_CONDITION_SATISFIED_KHR && portQaFreshPresent)
++            portQaFreshPresent();
+           destroy_sync(slot.revSync);
+         }
+         return AcquiredFrame{.slot = chosenSlot, .fbo = slot.workerFbo};
+@@ -602,6 +624,8 @@ std::optional<AcquiredFrame> acquire() {
+       Log.warn("[sdl2shim-efb] slot {} reverse-fence wait returned 0x{:x}; rendering into it anyway", slotIndex,
+                waited);
+     }
++    if (qa_server_wait() && waited == gl::EGL_CONDITION_SATISFIED_KHR && portQaFreshPresent)
++      portQaFreshPresent();
+     destroy_sync(slot.revSync);
+   } else {
+     g_lastRevSyncMs = 0.0;
+@@ -721,6 +745,10 @@ void flush_present() {
+     // Only fence the slot back if we actually read from it; otherwise the worker has nothing to
+     // wait on and can reuse it immediately.
+     slot.revSync = presentable ? create_fence() : nullptr;
++    if (presentable && qa_server_wait() && slot.revSync == nullptr) {
++      gl::gl.Finish();
++      if (portQaFreshPresent) portQaFreshPresent();
++    }
+     slot.state = SlotState::Free;
+   }
+   g_slotFreed.notify_one();
+diff --git a/lib/window.cpp b/lib/window.cpp
+index 91b5c01..e000091 100644
+--- a/lib/window.cpp
++++ b/lib/window.cpp
+@@ -393,6 +393,11 @@ bool create_window(AuroraBackend backend) {
+     }
+   }
+ 
++  // Local QEMU smoke only; never override physical panel dimensions.
++  if (std::getenv("TTYD_QA_LOCAL_640") && std::getenv("SDL3SHIM_SDL2_VIDEODRIVER") &&
++      std::strcmp(std::getenv("SDL3SHIM_SDL2_VIDEODRIVER"),"offscreen")==0) {
++    width=640;height=480;Log.info("QA local offscreen override: 640x480");
++  }
+   Sint32 posX = g_config.windowPosX;
+   Sint32 posY = g_config.windowPosY;
+   if (posX < 0 || posY < 0) {
+@@ -516,6 +521,13 @@ AuroraWindowSize get_window_size() {
+   AURORA_ASSERT(SDL_GetWindowSizeInPixels(g_window, &native_fb_w, &native_fb_h), "Failed to get window size in pixels: {}",
+          SDL_GetError());
+ 
++  // Private offscreen capture only: SDL can report an 819x614 logical
++  // drawable after settings resize even though the 640x480 pbuffer is fixed.
++  // Use the actual framebuffer dimensions so screenshot/UI is not cropped.
++  if (std::getenv("TTYD_QA_LOCAL_640") && std::getenv("SDL3SHIM_SDL2_VIDEODRIVER") &&
++      std::strcmp(std::getenv("SDL3SHIM_SDL2_VIDEODRIVER"),"offscreen")==0) {
++    native_fb_w=640;native_fb_h=480;
++  }
+   int fb_w = native_fb_w;
+   int fb_h = native_fb_h;
+   if (g_frameBufferScale > 0.f) {
+@@ -633,6 +645,17 @@ void request_frame_buffer_resize() {
+ }
+ 
+ void set_frame_buffer_scale(float scale) {
++  // Private QA opt-in: reduce actual GC base EFB size, not the presentation
++  // surface. Existing aspect, copy-coordinate and UI transforms remain in use.
++  if (scale == 1.f) {
++    if (const char* value = std::getenv("TTYD_QA_FB_SCALE")) {
++      char* end = nullptr;
++      const float multiplier = std::strtof(value, &end);
++      if (end != value && *end == '\0' && multiplier >= .75f && multiplier <= 1.f) {
++        scale = multiplier;
++      }
++    }
++  }
+   if (scale < 0.f) {
+     scale = 0.f;
+   }
