@@ -2,7 +2,9 @@
 
 An unofficial native ARM64 handheld adaptation of the open-source Paper Cut project, with a lightweight OpenGL ES renderer. It targets GKD Pixel 2 / RK3326 (ZyperOS). This is a source-patch and build workflow, **not a ROM, emulator image, or precompiled game download**.
 
-Targets 30 FPS on GKD Pixel 2.\n\n## Build from your own legally dumped game
+Targets 30 FPS on GKD Pixel 2.
+
+## Build from your own legally dumped game
 
 On Linux/WSL, install Git, CMake (3.25+), Ninja, Python 3, Clang 18/lld 18, AArch64 GNU cross compiler/binutils, and ARM64 GLES/EGL development libraries. See the pinned upstream Paper Cut and Aurora build documentation for other dependencies. The build requires network access for open-source dependencies.
 
