@@ -2,6 +2,8 @@
 
 An unofficial native ARM64 handheld adaptation of the open-source Paper Cut project, with a lightweight OpenGL ES renderer. It targets GKD Pixel 2 / RK3326 (ZyperOS) and has been boot-tested on RG28XX (muOS). This is a source-patch and build workflow, **not a ROM, emulator image, or precompiled game download**.
 
+**Upstream credits:** [LLCOOLT / Paper Cut](https://github.com/LLCOOLT/paper-cut) and [TTYD decompilation](https://github.com/LLCOOLT/ttyd), [jimmygzzmtz / Paper Cut R36S](https://github.com/jimmygzzmtz/paper-cut-r36s), [encounter / Aurora](https://github.com/encounter/aurora), [jimmygzzmtz / Aurora R36S](https://github.com/jimmygzzmtz/aurora-r36s), [bmdhacks / SDL bridge](https://github.com/bmdhacks/SDL), and [Producdevity / SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). See [full credits and provenance](CREDITS.md).
+
 Targets 30 FPS on GKD Pixel 2.
 
 ## Build from your own legally dumped game
