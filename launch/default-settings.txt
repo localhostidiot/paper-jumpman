@@ -11,3 +11,4 @@ language=1
 battery_saver=2
 fps=0
 overlay_fps=0
+bind_settings_pad2=5

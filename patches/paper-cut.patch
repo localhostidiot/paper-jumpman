@@ -106,3 +106,313 @@ index 5d54532..c745f4d 100644
          portProfMark(PROF_MAIN);
  #endif
          gp->deltaGame = OSGetTick() - base_tick;
+diff --git a/port/settings/features/bindings.cpp b/port/settings/features/bindings.cpp
+index 288b28f..e35e027 100644
+--- a/port/settings/features/bindings.cpp
++++ b/port/settings/features/bindings.cpp
+@@ -239,7 +239,7 @@ const bool sDeclared = [] {
+     std::snprintf(name, sizeof(name), "bind_%s_pad", a.id);
+     sSet[i].pad = portSettingsDeclare(name, a.pad, kPadLegacy, 1023);
+     std::snprintf(name, sizeof(name), "bind_%s_pad2", a.id);
+-    sSet[i].pad2 = portSettingsDeclare(name, kPadNone, kPadNone, 1023);
++    sSet[i].pad2 = portSettingsDeclare(name, i == PORT_BIND_SETTINGS ? SDL_GAMEPAD_BUTTON_GUIDE : kPadNone, kPadNone, 1023);
+   }
+   for (int i = 0; i < kGameRowCount; i++) {
+     sKey2[i] = portSettingsDeclare(kGameRows[i].key2, kGameRows[i].key2Default, PAD_KEY_INVALID, SDL_SCANCODE_COUNT - 1);
+@@ -1167,17 +1167,18 @@ void drawCell(const Cell& c, float width) {
+   ImGui::PopID();
+ }
+ 
+-void drawRow(int group, int row, float cellWidth) {
++void drawRow(int group, int row, float cellWidth, bool handheld = false) {
+   ImGui::TableNextRow();
+   ImGui::TableSetColumnIndex(0);
+   ImGui::AlignTextToFramePadding();
+   const char* name = group == kGroupGame ? kGameRows[row].name : kActions[row].name;
+   ImGui::TextUnformatted(portTr(name));
+-  for (int col = 0; col < kCols; col++) {
+-    ImGui::TableSetColumnIndex(col + 1);
++  const int firstCol = handheld ? 2 : 0;
++  for (int col = firstCol; col < kCols; col++) {
++    ImGui::TableSetColumnIndex(col - firstCol + 1);
+     drawCell(Cell{group, row, col}, cellWidth);
+   }
+-  ImGui::TableSetColumnIndex(kCols + 1);
++  ImGui::TableSetColumnIndex(kCols - firstCol + 1);
+   ImGui::PushID(group * 1000 + row);
+   bool changed = false;
+   for (int col = 0; col < kCols && !changed; col++) {
+@@ -1965,20 +1966,23 @@ void section(int) {
+     ImGui::TextDisabled("%s", portTr("No controller is this player: choose one under Controllers."));
+   }
+   profilesUi();
+-  const float cell = ImGui::GetFontSize() * 7.5f;
++  const bool handheld = SDL_getenv("TTYD_GKD_CONTROLS") != nullptr && !gPortLauncherShown;
++  const float cell = handheld ? ImGui::GetContentRegionAvail().x * 0.24f : ImGui::GetFontSize() * 7.5f;
+   const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit;
+   // rows tall enough for their buttons, clear of the header and of each other
+   ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ImGui::GetFontSize() * 0.3f, ImGui::GetFontSize() * 0.25f));
+-  if (ImGui::BeginTable("##bindings", kCols + 2, flags)) {
++  if (ImGui::BeginTable("##bindings", handheld ? 4 : kCols + 2, flags)) {
+     ImGui::TableSetupColumn(portTr("The game's buttons"), ImGuiTableColumnFlags_WidthStretch);
+-    ImGui::TableSetupColumn(portTr("Keyboard"), ImGuiTableColumnFlags_WidthFixed, cell);
+-    ImGui::TableSetupColumn(portTr("Second key"), ImGuiTableColumnFlags_WidthFixed, cell);
+-    ImGui::TableSetupColumn(portTr("Controller"), ImGuiTableColumnFlags_WidthFixed, cell * 1.3f);
+-    ImGui::TableSetupColumn(portTr("Second button"), ImGuiTableColumnFlags_WidthFixed, cell * 1.3f);
++    if (!handheld) {
++      ImGui::TableSetupColumn(portTr("Keyboard"), ImGuiTableColumnFlags_WidthFixed, cell);
++      ImGui::TableSetupColumn(portTr("Second key"), ImGuiTableColumnFlags_WidthFixed, cell);
++    }
++    ImGui::TableSetupColumn(portTr("Controller"), ImGuiTableColumnFlags_WidthFixed, cell * (handheld ? 1.f : 1.3f));
++    ImGui::TableSetupColumn(portTr("Second button"), ImGuiTableColumnFlags_WidthFixed, cell * (handheld ? 1.f : 1.3f));
+     ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
+     ImGui::TableHeadersRow();
+     for (int i = 0; i < kGameRowCount; i++) {
+-      drawRow(kGroupGame, i, -FLT_MIN);
++      drawRow(kGroupGame, i, -FLT_MIN, handheld);
+     }
+     ImGui::EndTable();
+   }
+@@ -1990,16 +1994,18 @@ void section(int) {
+   ImGui::SeparatorText(portTr("Paper Cut's actions"));
+   // rows tall enough for their buttons, clear of the header and of each other
+   ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ImGui::GetFontSize() * 0.3f, ImGui::GetFontSize() * 0.25f));
+-  if (ImGui::BeginTable("##actions", kCols + 2, flags)) {
++  if (ImGui::BeginTable("##actions", handheld ? 4 : kCols + 2, flags)) {
+     ImGui::TableSetupColumn(portTr("Action"), ImGuiTableColumnFlags_WidthStretch);
+-    ImGui::TableSetupColumn(portTr("Keyboard"), ImGuiTableColumnFlags_WidthFixed, cell);
+-    ImGui::TableSetupColumn(portTr("Second key"), ImGuiTableColumnFlags_WidthFixed, cell);
+-    ImGui::TableSetupColumn(portTr("Controller"), ImGuiTableColumnFlags_WidthFixed, cell * 1.3f);
+-    ImGui::TableSetupColumn(portTr("Second button"), ImGuiTableColumnFlags_WidthFixed, cell * 1.3f);
++    if (!handheld) {
++      ImGui::TableSetupColumn(portTr("Keyboard"), ImGuiTableColumnFlags_WidthFixed, cell);
++      ImGui::TableSetupColumn(portTr("Second key"), ImGuiTableColumnFlags_WidthFixed, cell);
++    }
++    ImGui::TableSetupColumn(portTr("Controller"), ImGuiTableColumnFlags_WidthFixed, cell * (handheld ? 1.f : 1.3f));
++    ImGui::TableSetupColumn(portTr("Second button"), ImGuiTableColumnFlags_WidthFixed, cell * (handheld ? 1.f : 1.3f));
+     ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
+     ImGui::TableHeadersRow();
+     for (int a = 0; a < PORT_BIND_COUNT; a++) {
+-      drawRow(kGroupAction, a, -FLT_MIN);
++      drawRow(kGroupAction, a, -FLT_MIN, handheld);
+     }
+     ImGui::EndTable();
+   }
+diff --git a/port/settings/settings_ui.cpp b/port/settings/settings_ui.cpp
+index 140afdc..047437c 100644
+--- a/port/settings/settings_ui.cpp
++++ b/port/settings/settings_ui.cpp
+@@ -12,6 +12,7 @@
+ #include "port/resume.h"
+ #include "port/restart.h"
+ #include "settings_ui.h"
++#include "handheld_settings_nav.h"
+ #include "launcher_style.h"
+ #include "button_glyphs.h"
+ #include "port/speed.h"
+@@ -70,6 +71,8 @@ namespace {
+ 
+ bool sOpen;
+ bool sWasOpen;
++HandheldSettingsNav sHandheldNav;
++bool handheldSettings() { return SDL_getenv("TTYD_GKD_CONTROLS") != nullptr; }
+ // the windows drawn this frame (the settings page, the crash notice): touches
+ // there are theirs, not the on-screen controls' (portSettingsOwnsPoint)
+ ImVec2 sWinMin[2], sWinMax[2];
+@@ -97,6 +100,7 @@ void setOpen(bool open) {
+     return;
+   }
+   sOpen = open;
++  sHandheldNav.reset();
+   PADBlockInput(open);
+   if (!open) {
+     portUiReleaseInput();
+@@ -1180,6 +1184,38 @@ void portSettingsTabs(bool inGame) {
+   PortSettings* s = portSettings();
+   sTabsInGame = inGame;
+   portRestartPending(); // (the values this run began with, before any is changed here)
++  if (inGame && handheldSettings()) {
++    const auto items = allItems();
++    std::vector<std::string> tabs;
++    for (const auto& tab : allTabs()) {
++      for (const Item* it : items) {
++        if (tab == it->tab && visible(s, *it, true)) {
++          tabs.push_back(tab);
++          break;
++        }
++      }
++    }
++    if (!sOpenAt.empty()) {
++      sHandheldNav.open(sOpenAt);
++      sOpenAt.clear();
++    }
++    sHandheldNav.draw(tabs, [](const char* label) { return portTr(label); },
++                     [&](const std::string& tab) {
++      ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.47f);
++      const char* group = nullptr;
++      bool first = true;
++      for (const Item* it : items) {
++        if (tab != it->tab || !visible(s, *it, true)) continue;
++        const char* now = it->group != nullptr ? it->group : group != nullptr ? "More" : nullptr;
++        if (now != nullptr && (group == nullptr || std::strcmp(now, group) != 0)) groupHeading(now, first);
++        group = now;
++        first = false;
++        drawItem(s, *it);
++      }
++      ImGui::PopItemWidth();
++    });
++    return;
++  }
+   static bool sSearchSet;
+   if (!sSearchSet) {
+     sSearchSet = true;
+@@ -1574,7 +1610,7 @@ extern "C" void portSettingsEvent(const void* sdlEvent) {
+   case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+     if (e->gbutton.button == SDL_GAMEPAD_BUTTON_EAST && sOpen && !portBindingsCapturing() &&
+         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
+-      setOpen(false); // B: back out of the page (ImGui closes an open list itself)
++      if (!handheldSettings() || !sHandheldNav.back()) setOpen(false); // B: category list, then close
+     }
+     break;
+   case SDL_EVENT_WINDOW_FOCUS_GAINED:
+diff --git a/port/src/common/snapheap_pc.c b/port/src/common/snapheap_pc.c
+index 6a2170a..7e317d5 100644
+--- a/port/src/common/snapheap_pc.c
++++ b/port/src/common/snapheap_pc.c
+@@ -40,6 +40,16 @@ typedef struct Header {
+ #define FIRST_BLOCK sizeof(Header)
+ 
+ static uint8_t* sBase;
++#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
++#include <unistd.h>
++#include <errno.h>
++static size_t sRegionSize = REGION_SIZE;
++static size_t sCommitted;
++static size_t sPageSize;
++#define HEAP_LIMIT sRegionSize
++#else
++#define HEAP_LIMIT REGION_SIZE
++#endif
+ #if defined(_WIN32)
+ static CRITICAL_SECTION sLock;
+ static INIT_ONCE sLockOnce = INIT_ONCE_STATIC_INIT;
+@@ -92,6 +102,14 @@ static int commitTo(size_t end) {
+         }
+         sCommitted = want;
+     }
++#elif !defined(__EMSCRIPTEN__)
++    if (end > sCommitted) {
++        size_t want = (end + sPageSize - 1) / sPageSize * sPageSize;
++        if (want > sRegionSize || mprotect(sBase + sCommitted, want - sCommitted, PROT_READ | PROT_WRITE) != 0) {
++            return 0;
++        }
++        sCommitted = want;
++    }
+ #else
+     (void)end;
+ #endif
+@@ -109,8 +127,23 @@ static int init(void) {
+     }
+ #else
+     {
+-        void* p = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+-        sBase = p == MAP_FAILED ? NULL : (uint8_t*)p;
++        long page = sysconf(_SC_PAGESIZE);
++        sPageSize = page > 0 ? (size_t)page : 4096;
++        /* Reserve virtual address space without charging 1 GiB of writable
++         * memory immediately (strict-overcommit handheld Linux). Commit pages
++         * as the heap grows. Fall back to smaller contiguous address ranges
++         * if an address-space limit prevents the nominal reservation. */
++        for (size_t cap = REGION_SIZE; cap >= ((size_t)128 << 20); cap /= 2) {
++            void* p = mmap(NULL, cap, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++            if (p == MAP_FAILED) continue;
++            sBase = (uint8_t*)p;
++            sRegionSize = cap;
++            if (commitTo(FIRST_BLOCK)) break;
++            munmap(p, cap);
++            sBase = NULL;
++            sCommitted = 0;
++        }
++        if (sBase) fprintf(stderr, "snapheap: reserved %zu MiB, committed on demand\n", sRegionSize >> 20);
+     }
+ #endif
+     if (sBase == NULL) {
+@@ -194,7 +227,7 @@ static void* allocLocked(size_t size) {
+         b->size |= 1;
+         return (uint8_t*)b + HDR;
+     }
+-    if (header()->top + need > REGION_SIZE || !commitTo(header()->top + need)) {
++    if (need > HEAP_LIMIT - header()->top || !commitTo(header()->top + need)) {
+         return NULL;
+     }
+     b = (Block*)(sBase + header()->top);
+@@ -296,7 +329,7 @@ int portSnapHeapCommit(size_t size) {
+     int ok;
+     lock();
+     init();
+-    ok = size <= REGION_SIZE && commitTo(size);
++    ok = size <= HEAP_LIMIT && commitTo(size);
+     unlock();
+     return ok;
+ }
+diff --git a/port/settings/handheld_settings_nav.h b/port/settings/handheld_settings_nav.h
+new file mode 100644
+--- /dev/null
++++ b/port/settings/handheld_settings_nav.h
+@@ -0,0 +1,56 @@
++#pragma once
++#include <imgui.h>
++#include <imgui_internal.h>
++#include <algorithm>
++#include <string>
++#include <vector>
++
++// Controller-first navigation for small displays. FocusItem does not activate.
++struct HandheldSettingsNav {
++  std::string selected = "Controls";
++  bool page = false;
++  bool focus = true;
++  void reset() { page = false; focus = true; }
++  void open(const std::string& tab) { selected = tab; page = true; focus = true; }
++  bool back() {
++    if (!page) return false;
++    reset();
++    return true;
++  }
++  template<class Translate, class DrawContent>
++  void draw(const std::vector<std::string>& tabs, Translate tr, DrawContent content) {
++    if (tabs.empty()) return;
++    if (std::find(tabs.begin(), tabs.end(), selected) == tabs.end()) selected = tabs.front();
++    ImGui::TextUnformatted(tr(page ? "B: Back to categories" : "A / Right: Open category"));
++    ImGui::Separator();
++    ImGui::PushID(page ? "handheld-settings-page" : "handheld-settings-categories");
++    if (focus) ImGui::SetNextWindowFocus();
++    ImGui::BeginChild("panel", ImVec2(0, 0));
++    if (page) {
++      ImGui::TextUnformatted(tr(selected.c_str()));
++      const bool goBack = ImGui::Button(tr("Back to categories"), ImVec2(-1, 0));
++      if (focus) { ImGui::FocusItem(); ImGui::SetNavCursorVisible(true); focus = false; }
++      if (goBack) back();
++      else content(selected);
++    } else {
++      const bool refocus = focus;
++      focus = false;
++      for (const auto& tab : tabs) {
++        const bool chosen = ImGui::Selectable(tr(tab.c_str()), tab == selected,
++                                             0, ImVec2(0, ImGui::GetFrameHeight()));
++        if (refocus && tab == selected) { ImGui::FocusItem(); ImGui::SetNavCursorVisible(true); }
++        if (!refocus && ImGui::IsItemFocused()) {
++          selected = tab;
++
++        }
++        if (chosen) open(tab);
++      }
++      // Right is an explicit category action, not an ImGui cross-window focus request.
++      if (!refocus && (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false) ||
++                      ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, false) ||
++                      ImGui::IsKeyPressed(ImGuiKey_RightArrow, false))) open(selected);
++    }
++    ImGui::EndChild();
++    ImGui::PopID();
++  }
++};
