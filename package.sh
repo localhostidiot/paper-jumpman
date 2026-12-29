@@ -25,4 +25,5 @@ fi
 cp "$root/launch/default-settings.txt" "$root/launch/render-scale.txt" "$runtime/"
 cp "$1" "$runtime/disc.iso"
 cp -r "$root/licenses" "$runtime/"
+cp "$root/LICENSE" "$runtime/licenses/Paper-Jumpman-MIT.txt"
 echo "Local only: $runtime. Keep your personal game disc private."

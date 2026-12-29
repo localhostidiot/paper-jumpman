@@ -12,3 +12,5 @@ Paper Jumpman is an independent handheld adaptation; it does not claim ownership
 - Brian Fink / localhostidiot and AI-assisted implementation: handheld integration, testing, EGL window-config fallback, SDL analog D-pad bridge, stick clamp correction, 30 FPS and render-scale integration and packaging.
 
 The included patch texts retain the relevant upstream source licenses. Third-party dependencies are built or fetched from their original sources under their own licenses. No original game disc, extracted assets, game music, proprietary cover art, saves, or executable is in this repository.
+
+Original Paper Jumpman integration contributions are offered under the [MIT license](LICENSE), without changing or extending the licenses of upstream code, third-party dependencies or game IP. The native persistent-buffer upload path and the optional EFB pass-streaming implementation are inherited from Aurora R36S; Paper Jumpman selects the tested non-streaming launcher setting.

@@ -4,7 +4,7 @@ An unofficial native ARM64 handheld adaptation of the open-source Paper Cut proj
 
 **Upstream credits:** [LLCOOLT / Paper Cut](https://github.com/LLCOOLT/paper-cut) and [TTYD decompilation](https://github.com/LLCOOLT/ttyd), [jimmygzzmtz / Paper Cut R36S](https://github.com/jimmygzzmtz/paper-cut-r36s), [encounter / Aurora](https://github.com/encounter/aurora), [jimmygzzmtz / Aurora R36S](https://github.com/jimmygzzmtz/aurora-r36s), [bmdhacks / SDL bridge](https://github.com/bmdhacks/SDL), and [Producdevity / SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). See [full credits and provenance](CREDITS.md).
 
-Targets 30 FPS on GKD Pixel 2.
+Targets 30 FPS on GKD Pixel 2. See [validation notes](docs/validation.md) for the tested handheld settings and limitations.
 
 ## Build from your own legally dumped game
 
@@ -20,8 +20,8 @@ For RG28XX/muOS, run `./package.sh "/absolute/path/to/your/USA-G8ME01.iso" muos`
 
 The default package script creates a local `dist/ports` directory. Copy its contents (including the hidden runtime directory) to your GKD Ports directory; scan the folder if needed. It includes your own input ISO only in the local output; **do not upload or redistribute that output**. The launcher checks the disc ID. Save normally in-game; the game stores saves and settings in the hidden runtime's `saves/` directory. Back it up before replacing a prior install. Do not overwrite a personal save folder.
 
-The scripts pin the upstream revisions and apply only text source patches. The actual tested build was compiled with these toolchain settings; a fresh end-to-end build using the new wrapper has not yet been independently run. The patch application checks passed against all three clean pinned trees.
+The scripts pin Paper Cut R36S, Aurora R36S and the SDL bridge revisions and apply only text source patches. SDL3 delegates its window, audio and controller operations to the handheld system SDL2; Aurora uses native OpenGL ES, not SDL GPU or Vulkan. See the validation notes for clean-build status and the tested toolchain.
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md) and [licenses](licenses/). No affiliation with Nintendo or upstream authors is implied.
+See [CREDITS.md](CREDITS.md), [LICENSE](LICENSE) (MIT, original Paper Jumpman contributions only), and [upstream licenses](licenses/). No affiliation with Nintendo or upstream authors is implied.
