@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# Unified patch context requires leading spaces, including blank lines.
+patches/zyper/*.patch -whitespace

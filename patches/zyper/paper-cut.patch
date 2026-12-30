@@ -1,0 +1,118 @@
+--- /dev/null
++++ b/port/src/common/smart_zero_reclaim.c
+@@ -0,0 +1,115 @@
++/* Checkpoint-only exact zero-page reclamation for the native US Paper smart heap.
++ * No live data or allocator metadata changed; free spans only, full pages only,
++ * mapped anonymous private memory only, resident zero pages only. */
++#include "memory.h"
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <time.h>
++extern void *MEM1Start, *MEM1End;
++extern void *heapStart[], *heapEnd[];
++extern SmartWork smartWork;
++extern int portSnapDiscBusy(void);
++extern u32 portARQPendingCount(void);
++extern void salPcLock(void), salPcUnlock(void);
++extern int aurora_dvd_reclaim_hold_idle(unsigned max_ms);
++extern void aurora_dvd_reclaim_release_idle(void);
++typedef struct {uintptr_t start,end;} Span;
++#define PAGE 4096u
++#define MAX_SPANS 2049u
++#define MEM1_SIZE (128u*1024u*1024u)
++static const unsigned char zero[PAGE];
++static int anon_private_rw(uintptr_t lo,uintptr_t hi) {
++    FILE *f=fopen("/proc/self/maps","re"); if(!f)return 0;
++    char line[512]; int ok=0;
++    while(fgets(line,sizeof line,f)) {
++        unsigned long long a,b,off,inode; unsigned d1,d2; char perm[5]={0}; int n=0;
++        if(sscanf(line,"%llx-%llx %4s %llx %x:%x %llu%n",&a,&b,perm,&off,&d1,&d2,&inode,&n)!=7)continue;
++        if(a>lo||b<hi)continue;
++        const char *q=line+n; while(*q==' '||*q=='\t')q++;
++        ok=!strcmp(perm,"rw-p")&&!off&&!d1&&!d2&&!inode&&(*q=='\n'||*q=='\0'); break;
++    } fclose(f);return ok;
++}
++static int descriptor(const smartEntry *p,const SmartWork *w) {
++    uintptr_t a=(uintptr_t)p,b=(uintptr_t)&w->work[0],e=(uintptr_t)&w->work[2048];
++    return a>=b&&a<e&&(a-b)%sizeof(*p)==0;
++}
++static int plan(const SmartWork *w,uintptr_t lo,uintptr_t hi,Span *sp,size_t *n) {
++    *n=0;
++    if(hi<lo||w->bytesLeft>hi-lo)return 0;
++    uintptr_t pos=lo+w->bytesLeft;
++    sp[(*n)++]=(Span){lo,pos};
++    const smartEntry *prev=NULL,*e=w->allocHead;
++    unsigned count=0;
++    for(;e;) {
++        if(++count>2048||!descriptor(e,w)||e->prev!=prev||e->inUse!=1||
++           (uintptr_t)e->address!=pos||e->size>hi-pos||e->spaceAfter>hi-pos-e->size)return 0;
++        pos+=e->size;sp[(*n)++]=(Span){pos,pos+e->spaceAfter};pos+=e->spaceAfter;prev=e;e=e->next;
++    }
++    if(prev!=w->allocTail||pos!=hi)return 0;
++    unsigned inuse=0;
++    for(unsigned i=0;i<2048;i++)if(w->work[i].inUse==1)inuse++;
++    return inuse==count;
++}
++static size_t reclaim(const Span *sp,size_t n,size_t *nonzero,size_t *absent,size_t *failed) {
++    size_t count=0; unsigned char vec[MEM1_SIZE/PAGE];
++    for(size_t i=0;i<n;i++) {
++        uintptr_t a=(sp[i].start+PAGE-1)&~(uintptr_t)(PAGE-1),b=sp[i].end&~(uintptr_t)(PAGE-1);
++        if(b<=a)continue;
++        if(b-a>MEM1_SIZE||mincore((void*)a,b-a,vec)!=0){(*failed)++;continue;}
++        uintptr_t begin=0;
++        for(uintptr_t q=a;q<=b;q+=PAGE) {
++            int eligible=0;
++            if(q<b) {
++                if(!(vec[(q-a)/PAGE]&1))(*absent)++;
++                else if(memcmp((const void*)q,zero,PAGE)==0)eligible=1;
++                else (*nonzero)++;
++            }
++            if(eligible&&!begin)begin=q;
++            if(!eligible&&begin) {
++                if(madvise((void*)begin,q-begin,MADV_DONTNEED)==0)count+=(q-begin)/PAGE;
++                else (*failed)++;
++                begin=0;
++            }
++        }
++    } return count;
++}
++void portCheckpointReclaimSmartZero(void) {
++    /* Actual checkpoint gate after GL fence drain; game main and cooperative fibers
++     * are blocked, audio locked. In this Aurora backend ARQ DMA is synchronous memcpy;
++     * portARQPendingCount counts only deferred game callbacks, not an in-flight DMA.
++     * The DVDMGR_READING flag may describe work queued on a parked fiber, not active IO.
++     * Optionally hold native DVD worker idle mutex for the entire zero-only scan.
++     * Do NOT poll or run deferred guest callbacks here, or advance game state. */
++    const uintptr_t mem=(uintptr_t)MEM1Start,memend=(uintptr_t)MEM1End;
++    const uintptr_t heap=(uintptr_t)heapStart[4],end=(uintptr_t)heapEnd[4],lo=(uintptr_t)smartWork.ptr;
++    if(sysconf(_SC_PAGESIZE)!=PAGE||!mem||memend<mem||memend-mem!=MEM1_SIZE||heap<mem||end>memend||end<heap||end-heap<32||lo!=heap+32||!anon_private_rw((lo+PAGE-1)&~(uintptr_t)(PAGE-1),end&~(uintptr_t)(PAGE-1))) {
++        fprintf(stderr,"Paper smart zero reclaim: skipped invalid/uninitialized anonymous owner\n");return;
++    }
++    const char *flag=getenv("PAPERCUT_STATE_SMART_IDLE");
++    const int smart_idle=flag && !strcmp(flag,"1");
++    /* OFF retains the previously verified implementation. */
++    if(!smart_idle&&(portSnapDiscBusy()||portARQPendingCount())) {fprintf(stderr,"Paper smart zero reclaim: skipped pending DVD/ARQ\n");return;}
++    salPcLock();
++    struct timespec before_idle,a,b; clock_gettime(CLOCK_MONOTONIC,&before_idle);
++    const int held=smart_idle && aurora_dvd_reclaim_hold_idle(25);
++    clock_gettime(CLOCK_MONOTONIC,&a);
++    long long wait_us=(long long)(a.tv_sec-before_idle.tv_sec)*1000000+(a.tv_nsec-before_idle.tv_nsec)/1000;
++    if(smart_idle&&!held) {
++        salPcUnlock(); fprintf(stderr,"Paper smart zero reclaim: skipped actual native DVD worker busy wait_us=%lld\n",wait_us);return;
++    }
++    Span spans[MAX_SPANS]; size_t n=0,nz=0,absent=0,failed=0,released=0;
++    const int dvd_pending=portSnapDiscBusy(); const u32 arq_pending=portARQPendingCount();
++    if((held||(!dvd_pending&&!arq_pending))&&plan(&smartWork,lo,end,spans,&n))released=reclaim(spans,n,&nz,&absent,&failed);
++    else failed++;
++    clock_gettime(CLOCK_MONOTONIC,&b);
++    if(held)aurora_dvd_reclaim_release_idle();
++    salPcUnlock();
++    if(smart_idle)fprintf(stderr,"Paper smart idle gate: native worker held idle, manager_pending=%d arq_callbacks_pending=%u wait_us=%lld\n",dvd_pending,(unsigned)arq_pending,wait_us);
++    long long us=(long long)(b.tv_sec-a.tv_sec)*1000000+(b.tv_nsec-a.tv_nsec)/1000;
++    fprintf(stderr,"Paper smart zero reclaim: spans=%zu released_pages=%zu nonzero_pages=%zu absent_pages=%zu failures=%zu us=%lld\n",n,released,nz,absent,failed,us);
++}

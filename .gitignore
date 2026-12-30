@@ -19,3 +19,11 @@ dist/
 *.log
 saves/
 cache/
+
+*.state
+*.state.*
+*.db
+*.db-wal
+*.db-shm
+*.sav
+*.bin

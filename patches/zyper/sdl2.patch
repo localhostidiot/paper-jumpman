@@ -1,0 +1,208 @@
+--- a/src/video/SDL_zyglstate.c
++++ b/src/video/SDL_zyglstate.c
+@@ -321,6 +321,93 @@
+ 	return true;
+ }
+ 
++/* Optional immutable buffer records use unused high bits in the old usage word.
++ * Mutable records are byte-identical. A new reader accepts old states; old
++ * readers reject immutable records at the original GL usage check. The flag
++ * word preserves exact EXT_buffer_storage permissions, not a guessed subset. */
++#define ZY_BUFFER_IMMUTABLE_MARK 0x40000000u
++#define ZY_GL_BUFFER_IMMUTABLE_STORAGE 0x821Fu
++#define ZY_GL_BUFFER_STORAGE_FLAGS 0x8220u
++typedef void (GL_APIENTRYP zy_buffer_storage_fn)(GLenum, GLsizeiptr, const void *, GLbitfield);
++__attribute__((visibility("default"))) int ZY_StateImmutableBuffersVersion(void) { return 1; }
++/* Renderer explicitly registers drained, reconstructible buffers for one save.
++ * No inference from size or usage; all other resources remain byte-exact. */
++#define ZY_BUFFER_TRANSIENT_MARK 0x80000000u
++#define ZY_TRANSIENT_MAX 8
++static uint32_t transient_ids[ZY_TRANSIENT_MAX];
++static uint64_t transient_sizes[ZY_TRANSIENT_MAX];
++static size_t transient_count;
++__attribute__((visibility("default"))) int ZY_StateTransientBuffersVersion(void) { return 1; }
++__attribute__((visibility("default"))) int ZY_StateTransientBuffers(const uint32_t *ids, const uint64_t *sizes, size_t count)
++{
++    size_t i, j;
++    transient_count = 0;
++    if (!count) return 0;
++    if (!ids || !sizes || count > ZY_TRANSIENT_MAX) return -1;
++    for (i = 0; i < count; ++i) {
++        if (!ids[i] || !sizes[i] || sizes[i] > INT_MAX) return -1;
++        for (j = 0; j < i; ++j) if (ids[j] == ids[i]) return -1;
++        transient_ids[i] = ids[i]; transient_sizes[i] = sizes[i];
++    }
++    transient_count = count;
++    return 0;
++}
++static bool buffer_transient_for_save(GLuint id, GLint size, int *encoded, char *why, size_t n)
++{
++    size_t i;
++    for (i = 0; i < transient_count; ++i) if (transient_ids[i] == id) {
++        const uint32_t tag = (uint32_t)*encoded;
++        const GLbitfield flags = (tag >> 16) & 0x3fff;
++        if (size <= 0 || transient_sizes[i] != (uint64_t)size ||
++            !(tag & ZY_BUFFER_IMMUTABLE_MARK) || !(flags & GL_MAP_WRITE_BIT) || !(flags & 0x100u))
++            NO("transient buffer %u owner/storage differs", id);
++        *encoded = (int)(tag | ZY_BUFFER_TRANSIENT_MARK);
++        return true;
++    }
++    return true;
++}
++
++static bool buffer_usage_for_save(GLint old, int *encoded, char *why, size_t n)
++{
++    GLint imm = 0, flags = 0; GLenum e;
++    clr();
++    glGetBufferParameteriv(GL_COPY_READ_BUFFER, ZY_GL_BUFFER_IMMUTABLE_STORAGE, &imm);
++    e = glGetError();
++    if (e == GL_INVALID_ENUM) { *encoded = old; return true; } /* no extension */
++    if (e) NO("immutable buffer query: 0x%x", e);
++    if (!imm) { *encoded = old; return true; }
++    glGetBufferParameteriv(GL_COPY_READ_BUFFER, ZY_GL_BUFFER_STORAGE_FLAGS, &flags);
++    e = glGetError();
++    if (e) NO("immutable buffer flags: 0x%x", e);
++    if (!(flags & GL_MAP_READ_BIT) || flags < 0 || flags > 0x3fff || old < 0 || old > 0xffff)
++        NO("immutable buffer cannot be read or stored exactly");
++    *encoded = (int)(ZY_BUFFER_IMMUTABLE_MARK | ((uint32_t)flags << 16) | (uint32_t)old);
++    return true;
++}
++static bool buffer_restore(GLsizei sz, int encoded, const void *p, char *why, size_t n)
++{
++    const uint32_t tag = (uint32_t)encoded;
++    if (tag & ZY_BUFFER_TRANSIENT_MARK) {
++        if (!(tag & ZY_BUFFER_IMMUTABLE_MARK) || p != NULL || sz <= 0) NO("invalid transient buffer record");
++    }
++    if (!(tag & ZY_BUFFER_IMMUTABLE_MARK)) {
++        if (sz) glBufferData(GL_COPY_WRITE_BUFFER, sz, p, encoded);
++    } else {
++        const GLbitfield flags = (tag >> 16) & 0x3fff;
++        zy_buffer_storage_fn fn = (zy_buffer_storage_fn)SDL_GL_GetProcAddress("glBufferStorageEXT");
++        if (!fn || sz <= 0 || !(flags & GL_MAP_READ_BIT)) NO("no immutable buffer storage or invalid flags");
++        if ((tag & ZY_BUFFER_TRANSIENT_MARK) && (!(flags & GL_MAP_WRITE_BIT) || !(flags & 0x100u)))
++            NO("invalid transient buffer permissions");
++        fn(GL_COPY_WRITE_BUFFER, sz, p, flags);
++        GLenum e = glGetError(); if (e) NO("immutable buffer restore: 0x%x", e);
++        GLint imm = 0, restored = 0;
++        glGetBufferParameteriv(GL_COPY_WRITE_BUFFER, ZY_GL_BUFFER_IMMUTABLE_STORAGE, &imm);
++        glGetBufferParameteriv(GL_COPY_WRITE_BUFFER, ZY_GL_BUFFER_STORAGE_FLAGS, &restored);
++        e = glGetError();
++        if (e || !imm || (GLbitfield)restored != flags) NO("immutable buffer restore flags differ");
++    }
++    return true;
++}
+ /* Every object into f. A NO leaves here at once: what this has bound, made and
+  * switched is gls_save's to put back */
+ static bool objects(FILE *f, GLuint *fbo, GLuint *bp, char *why, size_t n)
+@@ -348,7 +435,9 @@
+ 	HEAD(glIsBuffer) GLint sz, us, mp; void *p; glBindBuffer(GL_COPY_READ_BUFFER, k);
+ 		glGetBufferParameteriv(GL_COPY_READ_BUFFER, GL_BUFFER_SIZE, &sz); glGetBufferParameteriv(GL_COPY_READ_BUFFER, GL_BUFFER_USAGE, &us); glGetBufferParameteriv(GL_COPY_READ_BUFFER, GL_BUFFER_MAPPED, &mp);
+ 		if (mp) NO("buffer %d is mapped", k);
+-		wi(f, k); wi(f, sz); wi(f, us); if (sz) { if (!(p = glMapBufferRange(GL_COPY_READ_BUFFER, 0, sz, GL_MAP_READ_BIT))) NO("buffer %d cannot be read", k); fwrite(p, 1, sz, f); glUnmapBuffer(GL_COPY_READ_BUFFER); }
++		int encoded; if (!buffer_usage_for_save(us, &encoded, why, n)) return false;
++        if (!buffer_transient_for_save(k, sz, &encoded, why, n)) return false;
++		wi(f, k); wi(f, sz); wi(f, encoded); if (sz && !((uint32_t)encoded & ZY_BUFFER_TRANSIENT_MARK)) { if (!(p = glMapBufferRange(GL_COPY_READ_BUFFER, 0, sz, GL_MAP_READ_BIT))) NO("buffer %d cannot be read", k); fwrite(p, 1, sz, f); glUnmapBuffer(GL_COPY_READ_BUFFER); }
+ 	TAIL
+ 	glBindBuffer(GL_COPY_READ_BUFFER, 0);
+ 	if ((hi = top(glGenTextures, glDeleteTextures, glIsTexture)) < 0) NO("names of glGenTextures"); 
+@@ -494,7 +583,12 @@
+ 		isused[k] = 1; next = k + 1; }
+ 	  glUseProgram(0); for (i = 1; i <= hi; i++) if (!isused[i] && mk[i]) glDeleteProgram(i); for (i = 0; i < nd; i++) glDeleteShader(delsh[i]); }
+ 	RESERVE(glGenBuffers);
+-	for (i = 0; i < c; i++) { int k = ri(f), sz = ri(f), us = ri(f); void *p = room_for(BYTES, sz); if (!p) NO("no memory"); if (sz && fread(p, 1, sz, f) != (size_t)sz) NO("the file ends"); glBindBuffer(GL_COPY_WRITE_BUFFER, k); if (sz) glBufferData(GL_COPY_WRITE_BUFFER, sz, p, us); }
++	for (i = 0; i < c; i++) { int k = ri(f), sz = ri(f), us = ri(f); void *p = NULL;
++        if (sz < 0) NO("invalid buffer size");
++        if (!((uint32_t)us & ZY_BUFFER_TRANSIENT_MARK)) {
++            p = room_for(BYTES, sz); if (!p) NO("no memory"); if (sz && fread(p, 1, sz, f) != (size_t)sz) NO("the file ends");
++        }
++        glBindBuffer(GL_COPY_WRITE_BUFFER, k); if (!buffer_restore(sz, us, p, why, n)) return false; }
+ 	room_for(BYTES, 0);
+ 	glBindBuffer(GL_COPY_WRITE_BUFFER, 0); STEP("buffers");
+ 	RESERVE(glGenTextures); for (i = 0; i < c; i++) if (!tex_load(f, why, n)) return false;
+--- a/src/audio/alsa/SDL_alsa_audio.c
++++ b/src/audio/alsa/SDL_alsa_audio.c
+@@ -23,7 +23,7 @@
+ #ifdef SDL_AUDIO_DRIVER_ALSA
+ 
+ #ifndef SDL_ALSA_NON_BLOCKING
+-#define SDL_ALSA_NON_BLOCKING 0
++#define SDL_ALSA_NON_BLOCKING 1
+ #endif
+ 
+ /* without the thread, you will detect devices on startup, but will not get futher hotplug events. But that might be okay. */
+@@ -245,7 +245,10 @@
+ #if SDL_ALSA_NON_BLOCKING
+     const snd_pcm_sframes_t needed = (snd_pcm_sframes_t)this->spec.samples;
+     while (SDL_AtomicGet(&this->enabled)) {
+-        const snd_pcm_sframes_t rc = ALSA_snd_pcm_avail(this->hidden->pcm_handle);
++        snd_pcm_sframes_t rc = ALSA_snd_pcm_avail(this->hidden->pcm_handle);
++        if (rc == -EPIPE || rc == -ESTRPIPE) {
++            if (ALSA_snd_pcm_recover(this->hidden->pcm_handle, (int)rc, 1) >= 0) continue;
++        }
+         if ((rc < 0) && (rc != -EAGAIN)) {
+             /* Hmm, not much we can do - abort */
+             fprintf(stderr, "ALSA snd_pcm_avail failed (unrecoverable): %s\n",
+@@ -377,10 +380,19 @@
+ 
+     this->hidden->swizzle_func(this, this->hidden->mixbuf, frames_left);
+ 
+-    while (frames_left > 0 && SDL_AtomicGet(&this->enabled)) {
++    Uint32 stalled_at = SDL_GetTicks();
++    while (frames_left > 0 && SDL_AtomicGet(&this->enabled) && !SDL_AtomicGet(&this->shutdown)) {
+         int status = ALSA_snd_pcm_writei(this->hidden->pcm_handle,
+                                          sample_buf, frames_left);
+ 
++        if (status <= 0 && SDL_TICKS_PASSED(SDL_GetTicks(), stalled_at + 250)) {
++            /* A suspended dmix stream can stop accepting writes. Let SDL's callback loop
++             * continue and re-prime rather than waiting forever in PlayDevice. */
++            if (ALSA_snd_pcm_recover(this->hidden->pcm_handle, -EPIPE, 1) < 0)
++                SDL_OpenedAudioDeviceDisconnected(this);
++            return;
++        }
++        if (status > 0) stalled_at = SDL_GetTicks();
+         if (status < 0) {
+             if (status == -EAGAIN) {
+                 /* Apparently snd_pcm_recover() doesn't handle this case -
+--- a/src/video/SDL_zystate.c
++++ b/src/video/SDL_zystate.c
+@@ -366,7 +366,28 @@
+ static Uint32 shown_id;             /* the window a picture of was presented */
+ static SDL_threadID shown_by;       /* on this thread */
+ static bool asked;                  /* a request is read and not answered yet */
+-static bool wanted(void) { return asked || (asked = line(false)); }
++/* Optional application readiness gate. The helper pipe stays untouched until
++ * the presenting thread is at the application's actual checkpoint barrier.
++ * A missing gate retains the existing behaviour for every other port. */
++static pthread_mutex_t gate_lock = PTHREAD_MUTEX_INITIALIZER;
++static bool (*state_gate)(void *) = NULL;
++static void *state_gate_ctx;
++void ZY_StateSetGate(bool (*ready)(void *), void *ctx)
++{
++    pthread_mutex_lock(&gate_lock);
++    state_gate = ready;
++    state_gate_ctx = ctx;
++    pthread_mutex_unlock(&gate_lock);
++}
++static bool gate_ready(void)
++{
++    bool (*ready)(void *); void *ctx;
++    pthread_mutex_lock(&gate_lock);
++    ready = state_gate; ctx = state_gate_ctx;
++    pthread_mutex_unlock(&gate_lock);
++    return !ready || ready(ctx);
++}
++static bool wanted(void) { return gate_ready() && (asked || (asked = line(false))); }
+ static void ask(SDL_Window *window, bool at_pump)
+ {
+     if (!wanted()) return;
+--- a/src/video/SDL_zystate.h
++++ b/src/video/SDL_zystate.h
+@@ -17,6 +17,8 @@
+     bool (*take_back)(void *ctx, const char *dir, char *why, size_t n);
+ } ZY_StatePart;
+ extern __attribute__((visibility("default"))) int ZY_StateAdd(const ZY_StatePart *p);
++/* Optional: checked before reading a helper request. NULL restores default. */
++extern __attribute__((visibility("default"))) void ZY_StateSetGate(bool (*ready)(void *), void *ctx);
+ extern int zy_state_on;                         /* a helper started this program: 1 from the start to its end */
+ extern int zy_state_r;                          /* the request pipe, or -1: none, or the helper is gone */
+ void ZY_StateInit(void);

@@ -1,0 +1,78 @@
+--- a/src/core/linux/SDL_udev.c
++++ b/src/core/linux/SDL_udev.c
+@@ -134,6 +134,67 @@
+     return false;
+ }
+ 
++
++/* Only the native checkpoint launch uses SDL2's saved-process ABI.
++ * SDL3 haptic monitoring owns this separate netlink socket; it is not
++ * an input file and CRIU cannot query SO_PASSSEC on it.  Release and
++ * reconstruct the monitor at the same quiescent main-event boundary.
++ * Keep udev context, callbacks, enumerated devices and rumble untouched. */
++#include <dlfcn.h>
++#include <stdlib.h>
++typedef struct {
++    const char *name;
++    int order;
++    void *ctx;
++    bool (*can)(void *,char *,size_t);
++    bool (*let_go)(void *,const char *,char *,size_t);
++    bool (*take_back)(void *,const char *,char *,size_t);
++} PaperStatePart;
++static bool paper_udev_registered=false, paper_udev_recreate=false;
++static bool paper_udev_can(void *c,char *why,size_t n) { return true; }
++static bool paper_udev_letgo(void *c,const char *dir,char *why,size_t n) {
++    paper_udev_recreate = _this && _this->udev_mon;
++    if(paper_udev_recreate) {
++        _this->syms.udev_monitor_unref(_this->udev_mon);
++        _this->udev_mon=NULL;
++        SDL_Log("Paper checkpoint released SDL3 udev monitor");
++    }
++    return true;
++}
++static bool paper_udev_back(void *c,const char *dir,char *why,size_t n) {
++    if(!paper_udev_recreate) return true;
++    if(!_this || !_this->udev) {
++        SDL_snprintf(why,n,"SDL3 udev context missing"); return false;
++    }
++    _this->udev_mon=_this->syms.udev_monitor_new_from_netlink(_this->udev,"udev");
++    if(!_this->udev_mon) {
++        SDL_snprintf(why,n,"SDL3 udev monitor recreate"); return false;
++    }
++    if(_this->syms.udev_monitor_filter_add_match_subsystem_devtype(_this->udev_mon,"input",NULL)<0 ||
++       _this->syms.udev_monitor_filter_add_match_subsystem_devtype(_this->udev_mon,"sound",NULL)<0 ||
++       _this->syms.udev_monitor_enable_receiving(_this->udev_mon)<0) {
++        _this->syms.udev_monitor_unref(_this->udev_mon);
++        _this->udev_mon=NULL;
++        SDL_snprintf(why,n,"SDL3 udev monitor filters"); return false;
++    }
++    paper_udev_recreate=false;
++    SDL_Log("Paper checkpoint recreated SDL3 udev monitor");
++    return true;
++}
++static void paper_udev_register(void) {
++    if(paper_udev_registered || !SDL_getenv("ZY_STATE_FDS")) return;
++    const char *lib=SDL_getenv("SDL3SHIM_SDL2_LIB");
++    if(!lib) return;
++    void *h=dlopen(lib,RTLD_NOW|RTLD_NOLOAD);
++    if(!h) return;
++    int (*add)(const PaperStatePart *)=(int(*)(const PaperStatePart *))dlsym(h,"ZY_StateAdd");
++    const PaperStatePart part={"paper-sdl3-udev",35,NULL,paper_udev_can,paper_udev_letgo,paper_udev_back};
++    if(add && !add(&part)) {
++        paper_udev_registered=true;
++        SDL_Log("Paper checkpoint registered SDL3 udev monitor");
++    }
++    dlclose(h);
++}
+ bool SDL_UDEV_Init(void)
+ {
+     if (!_this) {
+@@ -172,6 +233,7 @@
+         SDL_UDEV_Scan();
+     }
+ 
++    paper_udev_register();
+     _this->ref_count += 1;
+ 
+     return true;

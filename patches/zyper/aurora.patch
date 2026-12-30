@@ -1,0 +1,591 @@
+--- a/lib/gl/context.cpp
++++ b/lib/gl/context.cpp
+@@ -9,6 +9,8 @@
+ Module Log("aurora::gl");
+ 
+ ContextMode g_mode = ContextMode::Desktop;
++bool checkpoint_hybrid=false;
++bool create_checkpoint_share();
+ 
+ // Desktop (SDL_GL) state
+ SDL_Window* g_window = nullptr;
+@@ -55,6 +57,9 @@
+   SDL_GL_MakeCurrent(g_window, g_renderCtx);
+   SDL_GL_SetSwapInterval(0);
+ 
++  // State mode leaves one SDL-managed context; shaders compile inline on the render worker.
++  checkpoint_hybrid=std::getenv("ZY_STATE_FDS")!=nullptr;
++  if (!checkpoint_hybrid) {
+   // A second context sharing objects with the render context, for the compiler
+   // thread. SDL makes a freshly created context current, so restore render after.
+   SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+@@ -65,11 +70,13 @@
+   } else {
+     Log.info("[gl] SDL_GL_CreateContext (share) succeeded: {}", static_cast<void*>(g_shareCtx));
+   }
++  }
+   SDL_GL_MakeCurrent(g_window, g_renderCtx);
+ 
+   if (!load(desktop_get_proc)) {
+     return false;
+   }
++  if (checkpoint_hybrid && !create_checkpoint_share()) { Log.error("Cannot create state-aware compiler context"); return false; }
+   const char* vendor = reinterpret_cast<const char*>(gl.GetString(GL_VENDOR));
+   const char* renderer = reinterpret_cast<const char*>(gl.GetString(GL_RENDERER));
+   const char* version = reinterpret_cast<const char*>(gl.GetString(GL_VERSION));
+@@ -105,6 +112,26 @@
+   return gl.eglCreatePbufferSurface(display, config, attribs);
+ }
+ 
++// Restore only the compiler's raw EGL context, shared with the SDL-managed render
++// context. No raw native EGL handles remain across a requested checkpoint.
++bool create_checkpoint_share() {
++  if (!gl.eglGetCurrentDisplay || !gl.eglGetCurrentContext || !gl.eglChooseConfig || !gl.eglCreateContext) return false;
++  g_eglDisplay=gl.eglGetCurrentDisplay(); EGLContext parent=gl.eglGetCurrentContext();
++  if (!g_eglDisplay || !parent) return false;
++  const bool havePbuffer=choose_pbuffer_config(g_eglDisplay,g_eglConfig);
++  if (!havePbuffer) {
++    using Query=EGLBoolean(*)(EGLDisplay,EGLContext,EGLint,EGLint*);
++    auto query=reinterpret_cast<Query>(gl::resolve(desktop_get_proc,"eglQueryContext"));
++    EGLint id=0,count=0; if (!query||!query(g_eglDisplay,parent,0x3028,&id)||id<=0) return false;
++    const EGLint attrs[]={0x3028,id,EGL_SURFACE_TYPE,-1,EGL_NONE};
++    if(!gl.eglChooseConfig(g_eglDisplay,attrs,&g_eglConfig,1,&count)||count<1)return false;
++  }
++  const EGLint attrs[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
++  g_eglShareCtx=gl.eglCreateContext(g_eglDisplay,g_eglConfig,parent,attrs);
++  if(!g_eglShareCtx)return false;
++  g_eglShareSurface=havePbuffer?create_dummy_pbuffer(g_eglDisplay,g_eglConfig):EGL_NO_SURFACE;
++  return true;
++}
+ bool create_device(const ContextConfig& cfg) {
+   if (cfg.eglDisplay == nullptr || cfg.shimGetProc == nullptr) {
+     Log.error("[gl] sdl2-shim context: missing EGLDisplay or getProc");
+@@ -199,7 +226,7 @@
+ }
+ 
+ bool make_share_current() {
+-  if (g_mode == ContextMode::Desktop) {
++  if (g_mode == ContextMode::Desktop && !checkpoint_hybrid) {
+     if (g_shareCtx == nullptr) {
+       Log.warn("[gl] make_share_current: g_shareCtx is null");
+       return false;
+@@ -223,14 +250,28 @@
+ }
+ 
+ bool has_share_context() {
+-  if (g_mode == ContextMode::Desktop) {
++  if (g_mode == ContextMode::Desktop && !checkpoint_hybrid) {
+     return g_shareCtx != nullptr;
+   }
+   return g_eglShareCtx != nullptr;
+ }
+ 
++// Called by the compiler thread itself before it exits; SDL TLS never owns this raw context.
++void release_checkpoint_compiler_thread() {
++  if(checkpoint_hybrid && g_eglDisplay) gl.eglMakeCurrent(g_eglDisplay,EGL_NO_SURFACE,EGL_NO_SURFACE,nullptr);
++}
++bool checkpoint_release_share() {
++  if(!checkpoint_hybrid) return false;
++  if(g_eglShareSurface!=EGL_NO_SURFACE) gl.eglDestroySurface(g_eglDisplay,g_eglShareSurface);
++  g_eglShareSurface=EGL_NO_SURFACE;
++  bool ok=!g_eglShareCtx || gl.eglDestroyContext(g_eglDisplay,g_eglShareCtx)==EGL_TRUE;
++  if(ok){g_eglShareCtx=nullptr;g_eglDisplay=nullptr;g_eglConfig=nullptr;}
++  return ok;
++}
++bool checkpoint_recreate_share(){return checkpoint_hybrid&&create_checkpoint_share();}
+ void destroy_contexts() {
+   if (g_mode == ContextMode::Desktop) {
++    if(checkpoint_hybrid) checkpoint_release_share();
+     SDL_GL_MakeCurrent(g_window, nullptr);
+     if (g_shareCtx != nullptr) {
+       SDL_GL_DestroyContext(g_shareCtx);
+--- a/lib/gl/context.hpp
++++ b/lib/gl/context.hpp
+@@ -43,6 +43,9 @@
+ bool has_share_context();
+ 
+ void destroy_contexts();
++void release_checkpoint_compiler_thread();
++bool checkpoint_release_share();
++bool checkpoint_recreate_share();
+ 
+ ContextMode current_mode();
+ 
+--- a/lib/gl/device.cpp
++++ b/lib/gl/device.cpp
+@@ -15,6 +15,7 @@
+ #include "../webgpu/gpu.hpp"
+ 
+ #include "../gfx/render_worker.hpp"
++#include "../gfx/common.hpp"
+ #include "../internal.hpp"
+ #include "../webgpu/sdl2shim_present.hpp"
+ #include "../window.hpp"
+@@ -35,6 +36,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <vector>
++#ifdef __linux__
++#include <dlfcn.h>
++#endif
+ 
+ namespace aurora::webgpu {
+ namespace {
+@@ -135,7 +139,7 @@
+   };
+   void* shimEglDisplay = nullptr;
+   const char* videoDriver = SDL_GetCurrentVideoDriver();
+-  if (videoDriver != nullptr && std::strcmp(videoDriver, "sdl2") == 0) {
++  if (videoDriver != nullptr && std::strcmp(videoDriver, "sdl2") == 0 && !std::getenv("ZY_STATE_FDS")) {
+     // The window is created with EXTERNAL_GRAPHICS_CONTEXT=true (window.cpp), so the shim does not
+     // borrow/publish the firmware EGL context until its sdl2 driver's GL_CreateContext hook runs.
+     // Until then the sdl2_backend.* properties are null. SDL_GL_CreateContext triggers that hook:
+@@ -202,6 +206,25 @@
+   // Device: the shim's borrowed context is current (create_device leaves it; our render context is
+   // never bound on main) -- caps are display-global so this is equivalent.
+   query_caps();
++  if (std::getenv("ZY_STATE_FDS")) {
++    // Old checkpoint helpers only restore mutable buffers. Opt in only when
++    // the exact loaded SDL helper advertises immutable storage preservation.
++    bool immutableCheckpoint=false;
++#ifdef __linux__
++    const char* enabled=std::getenv("PAPERCUT_STATE_PERSISTENT_BUFFERS");
++    const char* library=std::getenv("SDL3SHIM_SDL2_LIB");
++    if(enabled && std::strcmp(enabled,"1")==0 && library) {
++      if(void* h=dlopen(library,RTLD_NOW|RTLD_NOLOAD)) {
++        auto version=reinterpret_cast<int(*)()>(dlsym(h,"ZY_StateImmutableBuffersVersion"));
++        immutableCheckpoint=version && version()>=1;
++        dlclose(h);
++      }
++    }
++#endif
++    g_bufferStorageSupported=g_bufferStorageSupported && immutableCheckpoint;
++    Log.info("Checkpoint persistent buffer support: {}",g_bufferStorageSupported);
++    if (!gfx::checkpoint_gate_setup()) { Log.error("Missing checkpoint-safe firmware SDL2 gate"); return false; }
++  }
+ 
+   // Open the persistent program-binary cache now: a context is current (GL strings for the driver
+   // fingerprint are readable) and this runs before gfx::initialize -> initialize_pipeline_cache
+--- a/lib/gl/buffers.cpp
++++ b/lib/gl/buffers.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <cstdint>
+ #include <cstring>
++#include <cstdlib>
+ 
+ namespace aurora::gl {
+ namespace {
+@@ -24,8 +25,11 @@
+     // kept so that, if the mapping below fails, glBufferSubData is still legal on this buffer (the
+     // upload_buffer fallback path). GL_MAP_COHERENT_BIT means CPU writes reach the GPU with no
+     // glFlushMappedBufferRange.
+-    constexpr GLbitfield kStorageFlags =
+-        GL_DYNAMIC_STORAGE_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
++    // Checkpoint-enabled immutable storage must also allow a read-only map
++    // after the write mapping is released. Normal nonstate storage is identical.
++    const GLbitfield kStorageFlags =
++        GL_DYNAMIC_STORAGE_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT |
++        (std::getenv("ZY_STATE_FDS") ? GL_MAP_READ_BIT : 0u);
+     constexpr GLbitfield kMapFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+     gl.BufferStorage(target, static_cast<GLsizeiptr>(size), nullptr, kStorageFlags);
+     mapped = gl.MapBufferRange(target, 0, static_cast<GLsizeiptr>(size), kMapFlags);
+--- a/lib/gfx/common.cpp
++++ b/lib/gfx/common.cpp
+@@ -1,3 +1,14 @@
++#ifdef __linux__
++#include <dlfcn.h>
++#include <poll.h>
++#include <cerrno>
++#include <climits>
++#include <fcntl.h>
++#include <unistd.h>
++#ifdef __GLIBC__
++#include <malloc.h>
++#endif
++#endif
+ #include "common.hpp"
+ 
+ #include "clear.hpp"
+@@ -1380,7 +1391,7 @@
+   // per-frame ring buffers, the persistent native-geometry cache, the clear program, and
+   // the EFB render targets here, all with the context freshly current.
+   render_worker::enqueue_work([] {
+-    gl::make_render_current();
++    if (!gl::make_render_current()) Log.fatal("Could not bind the renderer GLES context");
+     // Per-frame ring: one persistent-mapped set per frame slot (double-buffered, fenced on reuse --
+     // see FrameBufferSet). select_frame_buffers points the active aliases at slot 0 for the first frame.
+     for (auto& set : g_frameBufferSets) {
+@@ -1613,6 +1624,224 @@
+   }
+ }
+ 
++// Native game clock owns its rebase; do not change a pre-existing pause.
++extern "C" void portClockPause(void) __attribute__((weak));
++extern "C" void portClockResume(void) __attribute__((weak));
++extern "C" int portIsPaused(void) __attribute__((weak));
++namespace {
++thread_local bool checkpoint_swap_safe=false;
++bool checkpoint_paused_clock=false;
++bool checkpoint_pending() {
++#ifdef __linux__
++  const char* p=std::getenv("ZY_STATE_FDS"); if (!p || *p<'0'||*p>'9') return false;
++  char* end=nullptr; errno=0; const long rd=std::strtol(p,&end,10);
++  if(errno||rd<0||rd>INT_MAX||*end!=','||end[1]<'0'||end[1]>'9') return false;
++  const long wr=std::strtol(end+1,&end,10);
++  if(errno||wr<0||wr>INT_MAX||*end||rd==wr) return false;
++  pollfd fd{int(rd),POLLIN,0}; return poll(&fd,1,0)==1 && (fd.revents&POLLIN);
++#else
++  return false;
++#endif
++}
++struct ZyperPart { const char* name; int order; void* ctx;
++  bool(*can)(void*,char*,size_t); bool(*let_go)(void*,const char*,char*,size_t); bool(*take_back)(void*,const char*,char*,size_t); };
++}
++#ifdef __GLIBC__
++static std::uint64_t checkpoint_rss_bytes() {
++    int fd=open("/proc/self/statm",O_RDONLY|O_CLOEXEC);
++    if(fd<0)return 0;
++    char b[128]={}; const auto n=read(fd,b,sizeof b-1); close(fd);
++    if(n<=0)return 0;
++    char*end=nullptr; (void)std::strtoull(b,&end,10);
++    if(!end)return 0;
++    const auto pages=std::strtoull(end,nullptr,10);
++    const long pg=sysconf(_SC_PAGESIZE);
++    return pg>0?pages*std::uint64_t(pg):0;
++}
++extern "C" void portCheckpointReclaimSmartZero(void) __attribute__((weak));
++static bool checkpoint_heap_trim(void*,const char*,char*,size_t) {
++    // The checkpoint gate is at a drained guest/GX boundary. SDL has already
++    // released GL (20), display (30) and pads (40). The process is not yet stopped
++    // by CRIU; glibc may safely lock its own arenas. Only free pages can be released.
++    if (const char* flag=std::getenv("PAPERCUT_STATE_SMART_ZERO"); flag && std::strcmp(flag,"1")==0 && portCheckpointReclaimSmartZero) portCheckpointReclaimSmartZero();
++    const auto rss_before=checkpoint_rss_bytes();
++    const auto before=mallinfo2();
++    const auto start=std::chrono::steady_clock::now();
++    const int released=malloc_trim(0);
++    const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now()-start).count();
++    const auto rss_after=checkpoint_rss_bytes();
++    const auto after=mallinfo2();
++    std::fprintf(stderr,"Paper checkpoint heap trim: result=%d rss_before=%llu rss_after=%llu arena_before=%zu arena_after=%zu free_before=%zu free_after=%zu used_before=%zu used_after=%zu mmapped_before=%zu mmapped_after=%zu trim_us=%lld\n",
++        released,(unsigned long long)rss_before,(unsigned long long)rss_after,
++        before.arena,after.arena,before.fordblks,after.fordblks,before.uordblks,after.uordblks,before.hblkhd,after.hblkhd,(long long)elapsed);
++    return true;
++}
++#endif
++// These are the only eight persistent Buffer owners (2 frame slots x3,
++// plus native geometry cache vertex/index). Their GPU read completion was
++// fenced by the existing checkpoint boundary; the guest/FIFO producer is
++// synchronized before this callback. No live mapping reaches CRIU.
++namespace {
++constexpr size_t CheckpointBufferCount=FrameSlotCount*3+2;
++std::array<bool,CheckpointBufferCount> checkpointRemap{};
++using TransientBuffers = int(*)(const uint32_t*,const uint64_t*,size_t);
++TransientBuffers checkpoint_transient_buffers=nullptr;
++
++static void checkpoint_discard_staging() {
++  const char* flag=std::getenv("PAPERCUT_STATE_DISCARD_STAGING");
++  if(!flag || std::strcmp(flag,"1")!=0 || g_recordingFrame!=nullptr || g_currentRenderPass!=UINT32_MAX) return;
++  // Final pass and all texture uploads were consumed FIFO-before this callback.
++  // Stats were copied by value and nothing reads packet staging again until
++  // begin_frame's reset() reserves fresh storage. Do not destroy packet handles.
++  size_t bytes=0;
++  for(auto& packet:g_framePackets) {
++    for(auto* b:{&packet.verts,&packet.uniforms,&packet.indices,&packet.storage,&packet.textureUpload}) {
++      bytes+=b->capacity();b->release();
++    }
++  }
++  Log.info("Checkpoint discarded completed CPU staging: {} bytes of backing capacity",bytes);
++}
++
++std::array<gl::Buffer*,CheckpointBufferCount> checkpoint_buffers() {
++  std::array<gl::Buffer*,CheckpointBufferCount> r{};
++  size_t i=0;
++  for(auto& set:g_frameBufferSets) {
++    r[i++]=&set.vertex; r[i++]=&set.uniform; r[i++]=&set.index;
++  }
++  r[i++]=&g_nativeVertexCacheBuffer; r[i]=&g_nativeIndexCacheBuffer;
++  return r;
++}
++// Metadata-only serialization is opt-in and only on the known eight immutable
++// owners. The next begin_frame already resets the per-frame data, and the
++// renderer's normal native-cache generation path retires all stale ranges.
++static bool checkpoint_mark_transient(char* why,size_t n) {
++  if(!checkpoint_transient_buffers) return true;
++  const auto owners=checkpoint_buffers();
++  // Never drop cache bytes while an active recording exists.
++  if(g_recordingFrame!=nullptr || g_currentRenderPass!=UINT32_MAX) {
++    std::snprintf(why,n,"transient buffers require completed frame");return false;
++  }
++  std::array<uint32_t,CheckpointBufferCount> ids{};
++  std::array<uint64_t,CheckpointBufferCount> sizes{};
++  size_t total=0;
++  for(size_t i=0;i<owners.size();++i) {
++    const auto* b=owners[i];
++    // If mapping wasn't active, exact immutable backing is not known; retain full serialization.
++    if(!checkpointRemap[i] || !b->id || !b->size) return true;
++    ids[i]=b->id;sizes[i]=b->size;total+=b->size;
++  }
++  if(checkpoint_transient_buffers(ids.data(),sizes.data(),ids.size())) {
++    std::snprintf(why,n,"transient buffer registration refused");return false;
++  }
++  request_native_geometry_cache_reset();
++  Log.info("Checkpoint transient GL owners: {} buffers, {} bytes omitted",ids.size(),total);
++  return true;
++}
++void checkpoint_remap_buffers() {
++  if(checkpoint_transient_buffers) (void)checkpoint_transient_buffers(nullptr,nullptr,0);
++  const auto owners=checkpoint_buffers();
++  if(std::none_of(checkpointRemap.begin(),checkpointRemap.end(),[](bool b){return b;}))return;
++  constexpr gl::GLbitfield flags=gl::GL_MAP_WRITE_BIT|gl::GL_MAP_PERSISTENT_BIT|gl::GL_MAP_COHERENT_BIT;
++  gl::GLint old=0;
++  // COPY_WRITE's binding query shares its target enum. Avoid modifying VAO
++  // element binding or renderer's shadow state for draw buffers.
++  gl::gl.GetIntegerv(gl::GL_COPY_WRITE_BUFFER,&old);
++  size_t remapped=0, fallback=0;
++  for(size_t i=0;i<owners.size();++i) {
++    if(!checkpointRemap[i])continue;
++    auto& b=*owners[i];
++    gl::gl.BindBuffer(gl::GL_COPY_WRITE_BUFFER,b.id);
++    b.mapped=gl::gl.MapBufferRange(gl::GL_COPY_WRITE_BUFFER,0,static_cast<gl::GLsizeiptr>(b.size),flags);
++    if(b.mapped)++remapped;
++    else {
++      // Immutable storage retains GL_DYNAMIC_STORAGE_BIT. BufferSubData is
++      // a legal exact fallback; no stale pointer is restored.
++      ++fallback;
++      (void)gl::gl.GetError();
++    }
++    checkpointRemap[i]=false;
++  }
++  gl::gl.BindBuffer(gl::GL_COPY_WRITE_BUFFER,static_cast<gl::GLuint>(old));
++  select_frame_buffers(g_recordingFrameSlot);
++  Log.info("Checkpoint persistent remap: {} mapped, {} exact mutable-upload fallbacks",remapped,fallback);
++}
++bool checkpoint_unmap_buffers(char* why,size_t n) {
++  const auto owners=checkpoint_buffers();
++  if(std::none_of(owners.begin(),owners.end(),[](const auto* b){return b->mapped!=nullptr;}))return true;
++  if(!gl::gl.UnmapBuffer || !gl::gl.MapBufferRange) {
++    std::snprintf(why,n,"persistent map lifecycle unavailable");return false;
++  }
++  gl::GLint old=0; gl::gl.GetIntegerv(gl::GL_COPY_WRITE_BUFFER,&old);
++  bool failed=false; size_t unmapped=0;
++  for(size_t i=0;i<owners.size();i++) {
++    auto& b=*owners[i];
++    if(!b.mapped)continue;
++    checkpointRemap[i]=true;
++    gl::gl.BindBuffer(gl::GL_COPY_WRITE_BUFFER,b.id);
++    const bool valid=gl::gl.UnmapBuffer(gl::GL_COPY_WRITE_BUFFER)!=0;
++    b.mapped=nullptr; ++unmapped;
++    if(!valid) {
++      // A false return means storage contents may be invalid; frame rings
++      // are rebuilt on next frame. Native cache references must be retired
++      // before next use if its contents are no longer guaranteed.
++      if(i>=FrameSlotCount*3) request_native_geometry_cache_reset();
++      failed=true;
++    }
++  }
++  gl::gl.BindBuffer(gl::GL_COPY_WRITE_BUFFER,static_cast<gl::GLuint>(old));
++  select_frame_buffers(g_recordingFrameSlot);
++  if(failed) {
++    checkpoint_remap_buffers();
++    std::snprintf(why,n,"persistent buffer unmap reported invalid contents");return false;
++  }
++  Log.info("Checkpoint persistent unmap: {} drained buffers",unmapped);
++  return true;
++}
++} // namespace
++bool checkpoint_gate_setup() {
++#ifdef __linux__
++  const char* lib=std::getenv("SDL3SHIM_SDL2_LIB"); if(!lib||!*lib) return false;
++  void* handle=dlopen(lib,RTLD_NOW|RTLD_NOLOAD); if(!handle) return false;
++  using Gate=void(*)(bool(*)(void*),void*); using Add=int(*)(const ZyperPart*);
++  auto gate=reinterpret_cast<Gate>(dlsym(handle,"ZY_StateSetGate"));
++  auto add=reinterpret_cast<Add>(dlsym(handle,"ZY_StateAdd"));
++  if (!gate||!add){dlclose(handle);return false;}
++  if(const char* flag=std::getenv("PAPERCUT_STATE_TRANSIENT_GL"); flag && std::strcmp(flag,"1")==0) {
++    auto ver=reinterpret_cast<int(*)()>(dlsym(handle,"ZY_StateTransientBuffersVersion"));
++    if(ver && ver()>=1) checkpoint_transient_buffers=reinterpret_cast<TransientBuffers>(dlsym(handle,"ZY_StateTransientBuffers"));
++    if(!checkpoint_transient_buffers) Log.warn("Checkpoint transient buffer opt-in unavailable; preserving full contents");
++  }
++  ZyperPart part{"aurora-paper-gl",10,nullptr,
++    [](void*,char* why,size_t n){if(!checkpoint_swap_safe){std::snprintf(why,n,"renderer owner not quiescent");return false;}return true;},
++    [](void*,const char*,char* why,size_t n){
++      // Retire every previously submitted frame and delete its opaque GLsync handles.
++      for(size_t i=0;i<g_frameBufferSets.size();++i) wait_frame_buffer_fence(i);
++      gl::gl.Finish();
++      auto err=gl::gl.GetError();if(err!=gl::GL_NO_ERROR){std::snprintf(why,n,"GPU finish error %u",unsigned(err));return false;}
++      if(!checkpoint_unmap_buffers(why,n))return false;
++      if(!checkpoint_mark_transient(why,n)){checkpoint_remap_buffers();return false;}
++      checkpoint_discard_staging();
++      checkpoint_paused_clock=portClockPause && portClockResume && portIsPaused && !portIsPaused();
++      if(checkpoint_paused_clock)portClockPause();
++      return true;
++    },[](void*,const char*,char*,size_t){checkpoint_remap_buffers();if(checkpoint_paused_clock){portClockResume();checkpoint_paused_clock=false;}return true;}};
++  if(add(&part)){dlclose(handle);return false;}
++#ifdef __GLIBC__
++  const char* trim=std::getenv("PAPERCUT_STATE_HEAP_TRIM");
++  if(trim && std::strcmp(trim,"1")==0){
++    const ZyperPart heap{"aurora-paper-heap-trim",50,nullptr,[](void*,char*,size_t){return true;},checkpoint_heap_trim,[](void*,const char*,char*,size_t){return true;}};
++    if(add(&heap))Log.warn("Optional checkpoint heap trim unavailable");
++    else Log.info("Checkpoint-only heap trim enabled at order 50");
++  }
++#endif
++  gate([](void*){return checkpoint_swap_safe;},nullptr); dlclose(handle);
++  Log.info("Paper checkpoint gate: request-only GL synchronization and compiler context release"); return true;
++#else
++  return false;
++#endif
++}
++
+ void end_frame(EndFrameCallback callback) {
+   ZoneScoped;
+   ASSERT(!g_inOffscreen, "end_frame called while offscreen rendering is active");
+@@ -1665,8 +1894,9 @@
+   // Snapshot the GL textures whose last handle dropped during this frame's record.
+   // They are destroyed inside the end-of-frame item below -- FIFO-after every pass
+   // that could still reference their raw ids (see ~TextureRef).
++  const bool checkpoint_request = checkpoint_pending();
+   const auto t_endEnq = s_logWorkerTimings ? PresentClock::now() : PresentClock::time_point{};
+-  render_worker::enqueue_end_frame(frameId, [frameSlot, t_endEnq, callback = std::move(callback),
++  render_worker::enqueue_end_frame(frameId, [frameSlot, t_endEnq, checkpoint_request, callback = std::move(callback),
+                                              deferredDestroys = take_deferred_texture_destroys()]() mutable {
+     const auto t_endStart = s_logWorkerTimings ? PresentClock::now() : PresentClock::time_point{};
+     for (auto& tex : deferredDestroys) {
+@@ -1692,7 +1922,14 @@
+     // buffer to submit. The callback (aurora.cpp) issues the present GL and swaps.
+     const auto tcb0 = s_logWorkerTimings ? PresentClock::now() : PresentClock::time_point{};
+     if (callback) {
+-      callback();
++      bool safe=checkpoint_request;
++      // Owners are idle at this boundary. Pause only on pending requests, never every frame.
++      if(safe && !checkpoint_suspend_compiler()) { Log.fatal("Could not quiesce state compiler context"); }
++      {
++        struct SwapGuard { explicit SwapGuard(bool s){checkpoint_swap_safe=s;} ~SwapGuard(){checkpoint_swap_safe=false;} } gate(safe);
++        callback();
++      }
++      if(safe && !checkpoint_resume_compiler()) Log.fatal("Could not restore state compiler context");
+     }
+     const auto tcb1 = s_logWorkerTimings ? PresentClock::now() : PresentClock::time_point{};
+     // Fence this slot's persistent buffer set: it stays "busy" until the GPU finishes everything
+@@ -1722,6 +1959,9 @@
+       g_workerLastEndDone = tcb3;
+     }
+   });
++  // Preserve normal asynchronous frame overlap. Only the actual firmware request
++  // blocks the owning game thread until the GL swap and state restore finish.
++  if (checkpoint_request) render_worker::synchronize();
+ }
+ 
+ uint32_t current_frame() noexcept { return g_frameIndex; }
+--- a/lib/gfx/common.hpp
++++ b/lib/gfx/common.hpp
+@@ -78,6 +78,7 @@
+ bool begin_frame();
+ void finish();
+ void end_frame(EndFrameCallback callback);
++bool checkpoint_gate_setup();
+ uint32_t current_frame() noexcept;
+ void render_pass(gl::PassEncoder& pass, uint32_t idx);
+ void after_submit() noexcept;
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -1120,6 +1120,7 @@
+     }
+     notify_pipeline_ready(true);
+   }
++  gl::release_checkpoint_compiler_thread();
+   if (g_hasPipelineThread) {
+     Log.info("[pipeline-cache] compilation thread exiting (end={} queued={})",
+              g_pipelineThreadEnd.load(), static_cast<uint32_t>(queuedPipelines));
+@@ -1271,6 +1272,40 @@
+   }
+ }
+ 
++// The actual checkpoint gate has drained all guest/GX work. The compile
++// thread must stop first (it may enqueue cache records). The writer drains its
++// queue before joining; finalize and close SQLite to release WAL/SHM locks.
++// This leaves every live shader/pipeline object and pending compile intact.
++static bool checkpoint_cache_writer_was_active=false;
++static bool checkpoint_cache_db_was_open=false;
++bool checkpoint_suspend_compiler() {
++  if(!g_hasPipelineThread || !g_pipelineThread.joinable())return false;
++  g_pipelineThreadEnd=true; g_pipelineQueueCv.notify_all(); g_pipelineReadyCv.notify_all();
++  g_pipelineThread.join();
++  checkpoint_cache_writer_was_active=g_pipelineCacheWriterThread.joinable();
++  stop_pipeline_cache_writer();
++  checkpoint_cache_db_was_open=(g_pipelineCacheDb!=nullptr);
++  if(checkpoint_cache_db_was_open) {
++    if(g_pipelineCacheLoadStmt) { sqlite3_finalize(g_pipelineCacheLoadStmt); g_pipelineCacheLoadStmt=nullptr; }
++    if(g_pipelineCacheUpsertStmt) { sqlite3_finalize(g_pipelineCacheUpsertStmt); g_pipelineCacheUpsertStmt=nullptr; }
++    const int rc=sqlite3_close(g_pipelineCacheDb);
++    if(rc!=SQLITE_OK) { Log.error("Paper checkpoint SQLite close failed: {}",rc); return false; }
++    g_pipelineCacheDb=nullptr;
++    Log.info("Paper checkpoint closed pipeline SQLite DB and writer");
++  }
++  return gl::checkpoint_release_share();
++}
++bool checkpoint_resume_compiler() {
++  if(!g_hasPipelineThread || !gl::checkpoint_recreate_share())return false;
++  if(checkpoint_cache_db_was_open) {
++    if(!prepare_pipeline_cache_db()) Log.warn("Paper checkpoint pipeline DB unavailable; live pipelines retained");
++    else if(checkpoint_cache_writer_was_active) start_pipeline_cache_writer();
++    Log.info("Paper checkpoint restored pipeline-cache SQLite state");
++  }
++  checkpoint_cache_db_was_open=false;
++  checkpoint_cache_writer_was_active=false;
++  g_pipelineThreadEnd=false;g_pipelineThread=std::thread(pipeline_worker); return true;
++}
+ void shutdown_pipeline_cache() {
+   if (g_hasPipelineThread) {
+     g_pipelineThreadEnd = true;
+--- a/lib/gfx/pipeline_cache.hpp
++++ b/lib/gfx/pipeline_cache.hpp
+@@ -22,6 +22,8 @@
+ 
+ void initialize_pipeline_cache();
+ void shutdown_pipeline_cache();
++bool checkpoint_suspend_compiler();
++bool checkpoint_resume_compiler();
+ void begin_pipeline_frame();
+ void end_pipeline_frame();
+ 
+--- a/lib/dolphin/dvd/dvd.cpp
++++ b/lib/dolphin/dvd/dvd.cpp
+@@ -543,6 +543,27 @@
+     }
+   }
+ 
++  // Checkpoint-only memory reclamation: game fibers are blocked and audio held.
++  // Wait boundedly for actual IO AND its callback, not the manager's READING flag.
++  // Retain the mutex across scanning so enqueue cannot start a new write.
++  // Never call OSYieldThread or run game callbacks from the render worker.
++  bool reclaim_hold_idle(unsigned max_ms) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
++    do {
++      if (m_mutex.try_lock()) {
++        if (m_running && !m_shutdown && m_thread.get_id() != std::this_thread::get_id() &&
++            m_queue.empty() && m_activeBlock == nullptr) {
++          return true;  // exact caller owns lock until reclaim_release_idle()
++        }
++        m_mutex.unlock();
++      }
++      if (std::chrono::steady_clock::now() >= deadline) return false;
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    } while (std::chrono::steady_clock::now() < deadline);
++    return false;
++  }
++  void reclaim_release_idle() { m_mutex.unlock(); }
++
+   // Every queued command done, callbacks included (a callback may queue more).
+   void wait_idle() {
+     if (std::this_thread::get_id() == m_thread.get_id()) {
+@@ -864,6 +885,8 @@
+ }
+ 
+ void aurora_dvd_wait_idle(void) { s_worker.wait_idle(); }
++extern "C" int aurora_dvd_reclaim_hold_idle(unsigned max_ms) { return s_worker.reclaim_hold_idle(max_ms) ? 1 : 0; }
++extern "C" void aurora_dvd_reclaim_release_idle(void) { s_worker.reclaim_release_idle(); }
+ 
+ void aurora_dvd_close(void) {
+   s_worker.stop();
